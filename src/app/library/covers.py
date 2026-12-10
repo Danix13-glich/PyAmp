@@ -107,3 +107,87 @@ def extract_cover(path: str | Path, dest_dir: str | Path | None = None) -> str |
         return None
     logger.info("Carátula extraída: %s", target.name)
     return str(target)
+
+
+def embed_cover(path: str | Path, data: bytes, mime: str = "image/jpeg") -> bool:
+    """Inserta ``data`` como carátula en el archivo de audio.
+
+    Soporta MP3/WAV/AIFF (ID3 APIC), MP4/M4A (covr), FLAC (pictures) y
+    Ogg (metadata_block_picture). Devuelve ``False`` si el formato no
+    admite imágenes o si algo falla: nunca rompe la descarga.
+    """
+    file_path = Path(path).expanduser()
+    if not data or not file_path.is_file():
+        return False
+    try:
+        audio = mutagen.File(str(file_path))
+    except Exception as exc:  # noqa: BLE001 - tags corruptos
+        logger.debug("embed_cover: mutagen falló en %s: %s", file_path.name, exc)
+        return False
+    if audio is None:
+        return False
+    try:
+        return _write_cover(audio, data, mime)
+    except Exception as exc:  # noqa: BLE001 - formato sin soporte de imágenes
+        logger.debug("embed_cover: sin soporte en %s: %s", file_path.name, exc)
+        return False
+
+
+def _write_cover(audio: Any, data: bytes, mime: str) -> bool:
+    from mutagen.flac import FLAC, Picture
+    from mutagen.id3 import APIC, ID3
+    from mutagen.mp4 import MP4, MP4Cover
+
+    # FLAC: pictures nativos.
+    if isinstance(audio, FLAC):
+        audio.clear_pictures()
+        picture = Picture()
+        picture.data = data
+        picture.mime = mime
+        picture.type = 3  # portada frontal
+        picture.desc = "Cover"
+        audio.add_picture(picture)
+        audio.save()
+        return True
+
+    # MP4 / M4A: «covr».
+    if isinstance(audio, MP4):
+        if audio.tags is None:
+            audio.add_tags()
+        imageformat = MP4Cover.FORMAT_PNG if "png" in mime.lower() else MP4Cover.FORMAT_JPEG
+        audio.tags["covr"] = [MP4Cover(data, imageformat=imageformat)]  # type: ignore[index]
+        audio.save()
+        return True
+
+    # El resto (MP3, WAV, AIFF…) usan ID3; Ogg usa un dict de claves.
+    tags = audio.tags
+    if tags is None:
+        try:
+            audio.add_tags()
+        except Exception:  # noqa: BLE001 - contenedor sin etiquetas
+            return False
+        tags = audio.tags
+    if tags is None:
+        return False
+
+    # ID3 (MP3, WAV, AIFF): APIC.
+    if isinstance(tags, ID3) or hasattr(tags, "getall"):
+        tags.add(APIC(encoding=3, mime=mime, type=3, desc="Cover", data=data))  # type: ignore[union-attr]
+        audio.save()
+        return True
+
+    # Ogg Vorbis / Ogg FLAC: metadata_block_picture en base64.
+    if hasattr(tags, "keys"):
+        import base64
+
+        picture = Picture()
+        picture.data = data
+        picture.mime = mime
+        picture.type = 3
+        picture.desc = "Cover"
+        encoded = base64.b64encode(picture.write()).decode("ascii")
+        tags["metadata_block_picture"] = [encoded]  # type: ignore[index]
+        audio.save()
+        return True
+
+    return False

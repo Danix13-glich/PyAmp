@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import logging
 import sys
 from collections.abc import Callable
@@ -8,7 +9,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QObject, QProcess, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QProcess, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -30,6 +31,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QMessageBox,
+    QSizePolicy,
     QSlider,
     QStackedWidget,
     QStyle,
@@ -38,28 +40,35 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.core.dx1 import export_dx1, import_dx1
+from app.core.pending_theme import save_pending_theme
 from app.core.player import STATE_PAUSED, STATE_PLAYING, STATE_STOPPED, Player
 from app.core.playlist import audio_filter_string, collect_audio_files
 from app.core.settings import (
     MEDIA_SHORTCUT_DEFAULTS,
     SHORTCUT_DEFAULTS,
     VIEW_CANCIONES,
+    VIEW_DESCARGAS,
     VIEW_FAVORITOS,
     VIEW_RADIO,
     Settings,
     get_settings,
 )
+from app.downloads.options_dialog import DownloadOptionsDialog
+from app.downloads.service import safe_filename
+from app.downloads.workers import DownloadWorker
 from app.i18n import set_language, tr
 from app.library.covers import extract_cover
 from app.library.database import LibraryDatabase, previous_month_key
 from app.library.favorites_io import export_favorites, import_favorites
 from app.library.metadata import format_audio_info, read_metadata, write_metadata
 from app.library.models import RadioStation, Track
-from app.library.scanner import ScannerThread
+from app.library.scanner import ImportTrackThread, ScannerThread
 from app.lyrics.online import OnlineLyricsWorker, lyrics_file_is_synced
 from app.notifications.notifier import Notifier
 from app.radio import RadioLibrary, RadioSearchWorker
 from app.radio.song_search import SongDownloadWorker, SongResult, SongSearchWorker
+from app.radio.station_art import StationArtWorker, station_art_path
 from app.themes import (
     DEFAULT_THEME_ID,
     Theme,
@@ -68,15 +77,17 @@ from app.themes import (
     load_themes,
     reload_themes,
 )
-from app.ui.cover_widget import CoverLabel
+from app.ui.cover_widget import CoverLabel, save_station_placeholder
+from app.ui.download_panel import DownloadPanel
 from app.ui.history_window import HistoryWindow
 from app.ui.lyrics_editor import LyricsEditorDialog
 from app.ui.lyrics_window import LyricsWindow, find_lrc_path
 from app.ui.metadata_editor import MetadataEditorDialog
 from app.ui.radio_panel import RadioPanel
-from app.ui.settings_dialog import SettingsDialog
+from app.ui.settings_dialog import ERASE_OPTIONS, SettingsDialog
 from app.ui.songs_table import (
     ACTION_DELETE,
+    ACTION_EDIT_LYRICS,
     ACTION_EDIT_METADATA,
     ACTION_FAVORITE,
     ACTION_HIDE,
@@ -85,8 +96,11 @@ from app.ui.songs_table import (
     ACTION_UNHIDE,
     SongsTable,
 )
-from app.ui.spectrum_widget import SpectrumWidget
-from app.utils.paths import PLAYLISTS_DIR
+from app.ui.spectrum_widget import SPECTRUM_WIDTH_PX, SpectrumWidget
+from app.updates.dialog import UpdateDialog
+from app.updates.workers import ReleaseCheckWorker
+from app.utils.disk_saver import compress_app_data, compress_project, human_size
+from app.utils.paths import COVERS_DIR, LYRICS_DIR, PLAYLISTS_DIR
 from app.utils.time_format import format_time
 from app.version import __version__
 
@@ -103,6 +117,16 @@ FACTORY_RESET_CLOSE_DELAY_MS = 500
 
 #: Separación (px) entre la ventana principal y la de letra.
 LYRICS_GAP_PX = 8
+
+#: En pantalla completa el espectrograma se lleva este peso del sobrante de la
+#: cabecera (la columna de texto mantiene peso 1).
+FULLSCREEN_SPECTRUM_STRETCH = 8
+#: Ancho máximo de un widget de Qt (QWIDGETSIZE_MAX; PySide6 no lo exporta).
+MAX_WIDGET_WIDTH = 16_777_215
+#: Tope de la cabecera al maximizar: 1/3 de la ventana, pero nunca por
+#: debajo de este valor para que no se recorte el contenido (carátula 64 px
+#: + fila de título + slider + botones ≈ 146 px en ventana normal).
+MIN_BIG_HEADER_PX = 240
 
 
 class _FolderLoader(QThread):
@@ -177,6 +201,10 @@ class MainWindow(QMainWindow):
     _quit_requested = Signal()
     _shuffle_requested = Signal(bool)
     _repeat_requested = Signal(bool)
+    #: "Siguiente/anterior" desde el panel del OS o los botones Bluetooth:
+    #: en radio cambian de emisora (nunca arrancan la lista de canciones).
+    _mpris_next_requested = Signal()
+    _mpris_prev_requested = Signal()
     #: Pulsar la notificación del historial (hilo D-Bus → hilo de UI).
     _history_requested = Signal()
 
@@ -198,6 +226,8 @@ class MainWindow(QMainWindow):
         self._folder_loader: _FolderLoader | None = None
         self._scanner: ScannerThread | None = None
         self._scan_queue: list[str] = []
+        self._auto_scan_done = False  # el escaneo automático solo corre una vez
+        self._restarting = False  # guarda contra dobles reinicios
         self._library = LibraryDatabase()
         self._duration_ms = 0
         self._last_folder = str(Path.home())
@@ -209,12 +239,22 @@ class MainWindow(QMainWindow):
         # cambiar de escritorio o abrir un diálogo modal.
         self._lyrics_sync_timer = QTimer(self)
         self._lyrics_sync_timer.setInterval(250)
-        self._lyrics_sync_timer.timeout.connect(self._sync_lyrics_position)
+        self._lyrics_sync_timer.timeout.connect(self._sync_playback_ui)
         self._lyrics_sync_timer.start()
         self._radio_station: RadioStation | None = None
         self._radio_search: RadioSearchWorker | None = None
+        #: Foto de la emisora en curso (guardada en resources/icons).
+        self._radio_art_path = ""
+        self._radio_art_url = ""
+        self._art_worker: StationArtWorker | None = None
+        self._pending_art_station: RadioStation | None = None
         self._radio_song_search: SongSearchWorker | None = None
         self._download_workers: set[SongDownloadWorker] = set()
+        self._track_download_worker: DownloadWorker | None = None
+        self._track_import_worker: ImportTrackThread | None = None
+        self._update_check_worker: ReleaseCheckWorker | None = None
+        #: Posición de la canción local antes de una vista previa de descarga.
+        self._preview_resume: tuple[str, int] | None = None
         #: True mientras la vista activa es la de radio (oculta transporte local).
         self._radio_view = False
         self._shortcut_actions: dict[str, QAction] = {}
@@ -270,6 +310,9 @@ class MainWindow(QMainWindow):
         text_col.addWidget(self._label_title)
         text_col.addWidget(self._label_artist)
         text_col.addWidget(self._label_album)
+        # Sin este sobrante, en pantalla completa las etiquetas se repartirían
+        # por toda la altura de la cabecera en lugar de quedar arriba.
+        text_col.addStretch(1)
         top_row.addLayout(text_col, stretch=1)
 
         # Espectrograma integrado en la cabecera (a la derecha, como Winamp).
@@ -448,11 +491,22 @@ class MainWindow(QMainWindow):
 
         self._radio = RadioLibrary(self._settings)
         self._radio_panel = RadioPanel(self._radio)
+        self._download_panel = DownloadPanel()
         self._stacked = QStackedWidget()
         self._stacked.addWidget(self._songs_table)  # índice 0: canciones
         self._stacked.addWidget(self._favorites_page)  # índice 1: favoritos
         self._stacked.addWidget(self._radio_panel)  # índice 2: radio
+        self._stacked.addWidget(self._download_panel)  # índice 3: descargas
         layout.addWidget(self._stacked, stretch=1)
+
+        # Referencias que usa changeEvent para agrandar la cabecera (y el
+        # espectrograma) cuando la ventana pasa a pantalla completa.
+        self._central_layout = layout
+        self._header_v = header_v
+        self._top_row = top_row
+        self._header_index = layout.indexOf(header_panel)
+        self._top_row_index = header_v.indexOf(top_row)
+        self._spectrum_index = top_row.indexOf(self._spectrum)
 
         self.setCentralWidget(central)
         self._build_menus()
@@ -478,10 +532,14 @@ class MainWindow(QMainWindow):
         self._register_shortcut("open_folder", action_open_folder)
         file_menu.addAction(action_open_folder)
 
-        action_scan = QAction(tr("Escanear carpeta en &biblioteca..."), self)
+        action_scan = QAction(tr("Escanear &biblioteca"), self)
         action_scan.triggered.connect(self._on_scan_library)
         self._action_scan = action_scan
         file_menu.addAction(action_scan)
+
+        action_scan_other = QAction(tr("Escanear &otra carpeta..."), self)
+        action_scan_other.triggered.connect(self._on_scan_other_folder)
+        file_menu.addAction(action_scan_other)
 
         file_menu.addSeparator()
 
@@ -495,11 +553,7 @@ class MainWindow(QMainWindow):
         self._register_shortcut("save_playlist", action_save)
         file_menu.addAction(action_save)
 
-        file_menu.addSeparator()
-
-        action_clear = QAction(tr("&Vaciar lista"), self)
-        action_clear.triggered.connect(self._on_clear_playlist)
-        file_menu.addAction(action_clear)
+        # «Vaciar lista» vive ahora en Ajustes → Avanzado → Eliminar datos.
 
         file_menu.addSeparator()
 
@@ -522,14 +576,20 @@ class MainWindow(QMainWindow):
         self._action_view_radio.setCheckable(True)
         self._action_view_radio.triggered.connect(lambda: self._set_view(VIEW_RADIO))
         self._register_shortcut("view_radio", self._action_view_radio)
+        self._action_view_downloads = QAction(tr("&Descargas"), self)
+        self._action_view_downloads.setCheckable(True)
+        self._action_view_downloads.triggered.connect(lambda: self._set_view(VIEW_DESCARGAS))
+        self._register_shortcut("view_downloads", self._action_view_downloads)
         view_group = QActionGroup(self)
         view_group.setExclusive(True)
         view_group.addAction(self._action_view_canciones)
         view_group.addAction(self._action_view_favoritos)
         view_group.addAction(self._action_view_radio)
+        view_group.addAction(self._action_view_downloads)
         view_menu.addAction(self._action_view_canciones)
         view_menu.addAction(self._action_view_favoritos)
         view_menu.addAction(self._action_view_radio)
+        view_menu.addAction(self._action_view_downloads)
 
         view_menu.addSeparator()
 
@@ -550,6 +610,17 @@ class MainWindow(QMainWindow):
         self._register_shortcut("lyrics", action_lyrics)
         view_menu.addAction(action_lyrics)
 
+        # Ventana grande (Alt+F11): maximiza sin perder los botones de la
+        # ventana ni tapar la barra de tareas. El estado lo refresca
+        # _sync_fullscreen_layout al entrar/salir (también con el botón de
+        # maximizar del escritorio, que no pasa por esta acción).
+        self._action_fullscreen = QAction(tr("Ventana grande"), self)
+        self._action_fullscreen.setCheckable(True)
+        self._action_fullscreen.setChecked(self._is_big_window())
+        self._action_fullscreen.triggered.connect(self._on_toggle_fullscreen)
+        self._register_shortcut("fullscreen", self._action_fullscreen)
+        view_menu.addAction(self._action_fullscreen)
+
         # Submenú de temas (mismo catálogo que Ajustes → Apariencia).
         self._themes_menu = view_menu.addMenu(tr("&Tema"))
         self._theme_group = QActionGroup(self)
@@ -560,9 +631,21 @@ class MainWindow(QMainWindow):
         edit_menu = self.menuBar().addMenu(tr("&Editar"))
 
         action_edit_lyrics = QAction(tr("&Editar letra..."), self)
-        action_edit_lyrics.setToolTip(tr("Editar o escribir la letra de la canción seleccionada"))
+        action_edit_lyrics.setToolTip(tr("Editar o escribir la letra de la canción actual"))
         action_edit_lyrics.triggered.connect(self._on_edit_lyrics)
         edit_menu.addAction(action_edit_lyrics)
+
+        action_edit_metadata = QAction(tr("Editar &metadata..."), self)
+        action_edit_metadata.setToolTip(
+            tr("Editar los datos de la canción actual (título, artista, álbum…)")
+        )
+        action_edit_metadata.triggered.connect(self._on_edit_metadata_current)
+        edit_menu.addAction(action_edit_metadata)
+
+        action_updates = QAction(tr("Buscar actuali&zaciones..."), self)
+        action_updates.setToolTip(tr("Comprueba en GitHub si hay una versión nueva de PyAmp"))
+        action_updates.triggered.connect(self._on_check_updates)
+        edit_menu.addAction(action_updates)
 
         edit_menu.addSeparator()
 
@@ -763,6 +846,8 @@ class MainWindow(QMainWindow):
         # Peticiones MPRIS (llegan desde el hilo del bus → hilo de UI).
         self._raise_requested.connect(self._raise_and_activate)
         self._quit_requested.connect(self.close)
+        self._mpris_next_requested.connect(self._on_next)
+        self._mpris_prev_requested.connect(self._on_prev)
         self._history_requested.connect(self._on_show_history)
 
         self._songs_table.track_activated.connect(self._on_library_track_activated)
@@ -780,6 +865,8 @@ class MainWindow(QMainWindow):
         self._radio_panel.stop_requested.connect(self._on_radio_stop)
         self._radio_panel.station_selected.connect(self._on_radio_selection)
         self._radio_panel.search_requested.connect(self._on_radio_search)
+        self._download_panel.preview_requested.connect(self._on_download_preview)
+        self._download_panel.download_requested.connect(self._on_download_requested)
 
         if not player.is_available:
             self.statusBar().showMessage(player.backend_error or tr("Audio no disponible"), 0)
@@ -833,6 +920,26 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------ biblioteca
     def _on_scan_library(self) -> None:
+        """Escanea la carpeta ya guardada, sin volver a preguntar.
+
+        Solo abre el selector si aún no hay ninguna carpeta guardada; para
+        añadir una distinta está «Archivo → Escanear otra carpeta...».
+        """
+        if self._scanner is not None and self._scanner.isRunning():
+            return
+        folders = [
+            folder
+            for folder in self._settings.library_folders
+            if Path(folder).expanduser().is_dir()
+        ]
+        if not folders:
+            self._on_scan_other_folder()
+            return
+        self._scan_queue = list(folders)
+        self._start_next_scan()
+
+    def _on_scan_other_folder(self) -> None:
+        """Pide una carpeta al usuario y la escanea (para añadir otra nueva)."""
         if self._scanner is not None and self._scanner.isRunning():
             return
         folder = QFileDialog.getExistingDirectory(
@@ -879,7 +986,7 @@ class MainWindow(QMainWindow):
             self._songs_table.refresh()
             self._favorites_table.refresh()
             self.statusBar().showMessage(
-                tr("Sin carpetas guardadas — «Archivo → Escanear carpeta en biblioteca...»"),
+                tr("Sin carpetas guardadas — «Archivo → Escanear biblioteca»"),
                 ERROR_TIMEOUT_MS,
             )
             return
@@ -945,6 +1052,7 @@ class MainWindow(QMainWindow):
             start = tracks.index(track)
         except ValueError:
             start = 0
+        self._restore_preview_resume(track)
         self._player.replace_playlist(tracks, start)
         logger.info(
             "Biblioteca: reproduciendo %r (%d pistas en contexto)",
@@ -1184,8 +1292,12 @@ class MainWindow(QMainWindow):
         self._label_album.setVisible(bool(track.album))
         self._label_format.setText(format_audio_info(track))
         if "://" in track.path:
-            self._show_station_badge(track.display_title)
-            cover = None
+            if self._radio_art_path and self._radio_art_url == track.path:
+                cover = self._radio_art_path
+                self._cover_label.set_cover(cover)
+            else:
+                self._show_station_badge(track.display_title)
+                cover = None
         else:
             cover = self._cover_for(track)
             self._cover_label.set_cover(cover)
@@ -1212,6 +1324,8 @@ class MainWindow(QMainWindow):
 
     def _reset_header(self) -> None:
         # Cabecera en reposo: sin restos de la última canción.
+        self._radio_art_path = ""
+        self._radio_art_url = ""
         self._label_title.setText(WINDOW_TITLE)
         self._label_title.setToolTip("")
         self._label_artist.setText("")
@@ -1326,20 +1440,22 @@ class MainWindow(QMainWindow):
             url=data["url"],
             genre=data["genre"],
             country=data["country"],
+            favicon=str(data.get("favicon", "") or ""),
         )
         self._radio_station = station
         self._on_radio_play(station)
         return self._player.state == STATE_PLAYING
 
     def _on_prev(self) -> None:
-        # En la vista de radio, anterior/siguiente cambian de emisora.
-        if self._radio_view:
+        # Si suena una emisora, F9/F11 cambian de emisora aunque la vista
+        # activa sea Canciones o Favoritos (no cambia de vista).
+        if self._player.is_stream or self._radio_view:
             self._radio_panel.select_relative(-1)
         else:
             self._player.prev()
 
     def _on_next(self) -> None:
-        if self._radio_view:
+        if self._player.is_stream or self._radio_view:
             self._radio_panel.select_relative(1)
         else:
             self._player.next()
@@ -1352,6 +1468,9 @@ class MainWindow(QMainWindow):
         elif mode == VIEW_RADIO:
             self._stacked.setCurrentIndex(2)
             action = self._action_view_radio
+        elif mode == VIEW_DESCARGAS:
+            self._stacked.setCurrentIndex(3)
+            action = self._action_view_downloads
         else:
             mode = VIEW_CANCIONES
             self._stacked.setCurrentIndex(0)
@@ -1366,6 +1485,8 @@ class MainWindow(QMainWindow):
             # anterior: la cabecera vuelve a su estado de reposo.
             if self._player.state == STATE_STOPPED and not self._player.is_stream:
                 self._reset_header()
+        elif mode == VIEW_DESCARGAS:
+            QTimer.singleShot(0, self._download_panel.focus_query)
         elif not self._player.is_stream and self._player.current_track is not None:
             self._show_track(self._player.current_track)
         if save:
@@ -1398,23 +1519,110 @@ class MainWindow(QMainWindow):
     def _on_radio_play(self, station: object) -> None:
         if not isinstance(station, RadioStation):
             return
+        previous = self._radio_station
         self._radio_station = station
+        if previous is None or previous.url != station.url:
+            # La foto de la emisora anterior no debe verse en la nueva.
+            self._radio_art_path = ""
+            self._radio_art_url = ""
         if self._player.play_stream(station.url, station.name, tr("Radio online")):
             self._settings.last_radio_station = {
                 "name": station.name,
                 "url": station.url,
                 "genre": station.genre,
                 "country": station.country,
+                "favicon": station.favicon,
             }
             self._radio_panel.show_message(tr("Reproduciendo {name}").format(name=station.name))
             self.statusBar().showMessage(
                 tr("▶ {name} (radio)").format(name=station.name), ERROR_TIMEOUT_MS
             )
+            self._start_station_art(station)
 
     def _on_radio_stop(self) -> None:
         self._player.stop()
         self._radio_station = None
+        self._radio_art_path = ""
+        self._radio_art_url = ""
         self._radio_panel.show_message(tr("Radio detenida"))
+
+    # ------------------------------------------------------------- foto radio
+    def _start_station_art(self, station: RadioStation) -> None:
+        """Descarga (o recupera) la foto de la emisora para cabecera y MPRIS."""
+        if self._radio_art_url == station.url and self._radio_art_path:
+            return  # Ya tenemos la foto de esta emisora.
+        self._radio_art_path = ""
+        self._radio_art_url = ""
+        worker = self._art_worker
+        if worker is not None and worker.isRunning():
+            # Hay una descarga en marcha: la reutilizamos para esta emisora.
+            self._pending_art_station = station
+            return
+        self._pending_art_station = None
+        worker = StationArtWorker(station)
+        self._art_worker = worker
+        worker.art_ready.connect(self._on_station_art_ready)
+        worker.art_failed.connect(self._on_station_art_failed)
+        worker.finished.connect(self._on_station_art_finished)
+        worker.start()
+
+    def _on_station_art_finished(self) -> None:
+        pending = self._pending_art_station
+        self._art_worker = None
+        self._pending_art_station = None
+        if pending is None:
+            return
+        if self._radio_station is not None and self._radio_station.url == pending.url:
+            self._start_station_art(pending)
+
+    def _on_station_art_ready(self, path: str) -> None:
+        worker = self.sender()
+        station = getattr(worker, "station", None)
+        if not isinstance(station, RadioStation) or not self._is_current_station(station):
+            return
+        self._apply_station_art(station, path)
+
+    def _on_station_art_failed(self, station: object) -> None:
+        if not isinstance(station, RadioStation) or not self._is_current_station(station):
+            return
+        # Sin foto remota: guardamos el rótulo de reserva como imagen.
+        target = station_art_path(station)
+        saved = save_station_placeholder(
+            station.name,
+            self._theme.color("accent"),
+            self._theme.color("accent_text"),
+            target,
+        )
+        if saved:
+            self._apply_station_art(station, str(target))
+
+    def _is_current_station(self, station: RadioStation) -> bool:
+        return (
+            self._player.is_stream
+            and self._radio_station is not None
+            and self._radio_station.url == station.url
+        )
+
+    def _apply_station_art(self, station: RadioStation, path: str) -> None:
+        self._radio_art_path = path
+        self._radio_art_url = station.url
+        if not self._player.is_stream:
+            return
+        self._cover_label.set_cover(path)
+        if self._mpris is not None:
+            self._mpris.update_metadata(path)
+
+    def _refresh_station_visual(self) -> None:
+        """Muestra la foto de la emisora si la tenemos; si no, su rótulo."""
+        station = self._radio_station
+        if self._radio_art_path and station is not None and self._radio_art_url == station.url:
+            self._cover_label.setVisible(self._settings.show_cover)
+            if not self._settings.show_cover:
+                return
+            self._cover_label.set_cover(self._radio_art_path)
+            return
+        if station is not None:
+            self._show_station_badge(station.name)
 
     def _on_radio_search(self) -> None:
         if self._radio_search is not None and self._radio_search.isRunning():
@@ -1554,6 +1762,8 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _on_download_finished(self, path: str) -> None:
+        title = ""
+        artist = ""
         try:
             info = read_metadata(path)
             track = Track(
@@ -1563,15 +1773,32 @@ class MainWindow(QMainWindow):
                 album=info.album,
                 duration_ms=info.duration_ms,
             )
+            title = track.title or ""
+            artist = track.artist or ""
             self._library.upsert_track(track)
             self._songs_table.refresh()
             self._favorites_table.refresh()
         except Exception as exc:  # noqa: BLE001 - el archivo ya está descargado
             logger.warning("No se pudo añadir la descarga a la biblioteca: %s", exc)
+        self._record_download(path, title=title, artist=artist, source="search")
         self.statusBar().showMessage(
             tr("Canción descargada: {path}").format(path=path), ERROR_TIMEOUT_MS
         )
         self._notifier.notify(tr("Canción descargada"), Path(path).name)
+
+    def _record_download(
+        self, path: str, *, title: str = "", artist: str = "", source: str = ""
+    ) -> None:
+        """Anota la descarga en el historial (Ajustes → Avanzado lo puede borrar)."""
+        try:
+            self._library.record_download(
+                path=path,
+                title=title or Path(path).stem,
+                artist=artist,
+                source=source,
+            )
+        except Exception as exc:  # noqa: BLE001 - el historial no rompe descargas
+            logger.warning("No se pudo registrar la descarga: %s", exc)
 
     def _on_download_failed(self, message: str) -> None:
         if message == "yt-dlp":
@@ -1587,10 +1814,103 @@ class MainWindow(QMainWindow):
         self._download_workers.discard(worker)
         worker.deleteLater()
 
+    # ------------------------------------------------- descargas (Ctrl+4)
+    def _on_download_preview(self, url: str, title: str, artist: str) -> None:
+        current = self._player.current_track
+        if (
+            current is not None
+            and not self._player.is_stream
+            and current.path
+            and "://" not in current.path
+        ):
+            # Guarda por dónde iba la canción local para poder volver a ella.
+            self._preview_resume = (current.path, self._player.position_ms())
+        if self._player.play_stream(url, title, artist):
+            self.statusBar().showMessage(
+                tr("▶ Escuchando vista previa: {name}").format(name=title or url),
+                ERROR_TIMEOUT_MS,
+            )
+            preview_track = self._player.current_track
+            if preview_track is not None:
+                self._show_track(preview_track)
+
+    def _restore_preview_resume(self, track: Track) -> None:
+        resume = self._preview_resume
+        if resume is None or resume[0] != track.path:
+            return
+        self._preview_resume = None
+        if resume[1] > 0:
+            self._player.set_resume_position(resume[1], track.path)
+
+    def _on_download_requested(self, entry: object) -> None:
+        if not isinstance(entry, dict):
+            return
+        url = str(entry.get("url") or "")
+        title = str(entry.get("title") or "")
+        if not url:
+            return
+        dialog = DownloadOptionsDialog(
+            str(self._download_folder()), self, filename=safe_filename(title)
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        folder = dialog.folder
+        fmt = dialog.fmt
+        name = dialog.filename or title
+        self.statusBar().showMessage(
+            tr("Descargando «{name}» en {folder}…").format(name=name, folder=folder), 0
+        )
+        worker = DownloadWorker(url, folder, fmt, filename=dialog.filename, parent=self)
+        self._track_download_worker = worker
+        worker.progress_changed.connect(
+            lambda percent, name=title: self._download_panel.set_status(
+                tr("Descargando {name}… {percent}%").format(name=name, percent=percent)
+            )
+        )
+        worker.download_finished.connect(self._on_track_download_finished)
+        worker.failed.connect(self._on_track_download_failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_track_download_finished(self, path: str) -> None:
+        self._track_download_worker = None
+        self._download_panel.set_status(tr("Descarga completada: {path}").format(path=path))
+        self.statusBar().showMessage(
+            tr("Canción descargada: {path}").format(path=path), ERROR_TIMEOUT_MS
+        )
+        self._notifier.notify(tr("Canción descargada"), Path(path).name)
+        self._record_download(path, source="downloads")
+        folder = str(Path(path).parent)
+        self._remember_scan_folder(folder)
+        importer = ImportTrackThread(self._library.path, path, self)
+        self._track_import_worker = importer
+        importer.import_finished.connect(self._on_track_import_finished)
+        importer.import_error.connect(self._on_track_import_failed)
+        importer.finished.connect(importer.deleteLater)
+        importer.start()
+
+    def _on_track_download_failed(self, message: str) -> None:
+        self._track_download_worker = None
+        text = tr("No se pudo descargar la canción: {error}").format(error=message)
+        self._download_panel.set_status(text)
+        self.statusBar().showMessage(text, ERROR_TIMEOUT_MS)
+
+    def _on_track_import_finished(self, path: str) -> None:
+        self._track_import_worker = None
+        self._songs_table.refresh()
+        self._favorites_table.refresh()
+        self._download_panel.set_status(tr("Añadida a la biblioteca: {path}").format(path=path))
+
+    def _on_track_import_failed(self, message: str) -> None:
+        self._track_import_worker = None
+        self._download_panel.set_status(
+            tr("Descargada, pero no se pudo añadir a la biblioteca: {error}").format(error=message)
+        )
+
     def _on_radio_selection(self, station: object) -> None:
         if isinstance(station, RadioStation):
             self._radio_station = station
-            self._show_station_badge(station.name)
+            self._refresh_station_visual()
 
     def _show_station_badge(self, name: str) -> None:
         self._cover_label.setVisible(self._settings.show_cover)
@@ -1619,6 +1939,8 @@ class MainWindow(QMainWindow):
             self._delete_track(track)
         elif action == ACTION_EDIT_METADATA:
             self._edit_track_metadata(track)
+        elif action == ACTION_EDIT_LYRICS:
+            self._open_lyrics_editor(track)
 
     def _set_hidden(self, track: Track, hidden: bool) -> None:
         try:
@@ -1734,7 +2056,53 @@ class MainWindow(QMainWindow):
         dialog.apply_audio_device.connect(self._apply_audio_device_from_dialog)
         dialog.test_notification.connect(self._send_test_notification)
         dialog.factory_reset.connect(self._on_factory_reset)
+        dialog.erase_data.connect(self._on_erase_data)
+        dialog.erase_main_data.connect(self._on_erase_main_data)
+        dialog.export_dx1_requested.connect(self._on_export_dx1)
+        dialog.import_dx1_requested.connect(self._on_import_dx1)
+        self._restart_after_settings = False
         dialog.exec()
+        if getattr(self, "_restart_after_settings", False):
+            QTimer.singleShot(0, self._restart_app)
+
+    # ------------------------------------------------------------- .dx1
+    def _on_export_dx1(self, path: str) -> None:
+        try:
+            target = export_dx1(path, self._settings, self._library, self._radio)
+        except OSError:
+            logger.exception("no se pudo exportar la configuración")
+            QMessageBox.warning(self, tr("Error"), tr("No se pudo escribir el archivo .dx1."))
+            return
+        QMessageBox.information(
+            self,
+            tr("Configuración exportada"),
+            tr("Guardado en:\n{path}").format(path=target),
+        )
+
+    def _on_import_dx1(self, path: str) -> None:
+        answer = QMessageBox.question(
+            self,
+            tr("Importar configuración"),
+            tr("Se sustituirán los ajustes actuales por los del archivo. ¿Continuar?"),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            summary = import_dx1(path, self._settings)
+        except (OSError, ValueError, TypeError):
+            logger.exception("no se pudo importar la configuración")
+            QMessageBox.warning(self, tr("Error"), tr("El archivo no es un .dx1 válido."))
+            return
+        QMessageBox.information(
+            self,
+            tr("Configuración importada"),
+            tr("{count} ajustes restaurados. PyAmp se reiniciará para aplicarlos.").format(
+                count=summary["settings"]
+            ),
+        )
+        self._restart_after_settings = True
 
     def _on_factory_reset(self) -> None:
         # Evita que closeEvent vuelva a escribir geometría, lista o posición.
@@ -1767,15 +2135,104 @@ class MainWindow(QMainWindow):
         self.close()
         QApplication.quit()
 
-    def _delete_saved_playlists(self) -> None:
+    def _delete_saved_playlists(self) -> int:
         if not PLAYLISTS_DIR.is_dir():
-            return
+            return 0
+        removed = 0
         for pattern in ("*.m3u", "*.m3u8"):
             for path in PLAYLISTS_DIR.glob(pattern):
                 try:
                     path.unlink()
+                    removed += 1
                 except OSError as exc:
                     logger.warning("No se pudo borrar la lista %s: %s", path, exc)
+        return removed
+
+    # ----------------------------------------------------- eliminar datos
+    def _on_erase_data(self, items: list) -> None:
+        """Borra los datos marcados en Ajustes → Avanzado → Eliminar datos."""
+        if not items:
+            return
+        removed: dict[str, int] = {}
+        try:
+            if "favorites" in items:
+                removed["favorites"] = self._library.clear_favorites()
+            if "played" in items:
+                removed["played"] = self._library.clear_play_history()
+            if "searches" in items:
+                removed["searches"] = self._library.clear_search_history()
+            if "downloads" in items:
+                removed["downloads"] = self._library.clear_downloads()
+            if "playlists" in items:
+                removed["playlists"] = (
+                    self._library.clear_playlists() + self._delete_saved_playlists()
+                )
+            if "songs" in items:
+                removed["songs"] = self._library.clear_tracks()
+            if "playlist" in items:
+                self._on_clear_playlist()
+            if "radio" in items:
+                removed["radio"] = self._clear_radio_data()
+            if "lyrics" in items:
+                removed["lyrics"] = self._delete_data_files(LYRICS_DIR, ("*.lrc",))
+            if "covers" in items:
+                removed["covers"] = self._delete_data_files(
+                    COVERS_DIR, ("*.jpg", "*.jpeg", "*.png", "*.webp")
+                )
+        except Exception as exc:  # noqa: BLE001 - un borrado parcial no rompe la app
+            logger.exception("No se pudieron borrar todos los datos")
+            QMessageBox.critical(
+                self,
+                tr("Eliminar datos"),
+                tr("No se pudo completar el borrado: {error}").format(error=exc),
+            )
+            return
+        self._songs_table.refresh()
+        self._favorites_table.refresh()
+        self._radio_panel.refresh()
+        self.statusBar().showMessage(self._erase_summary(removed), ERROR_TIMEOUT_MS)
+
+    def _on_erase_main_data(self) -> None:
+        # Botón rojo: los tres datos principales de golpe.
+        self._on_erase_data(["radio", "favorites", "songs"])
+
+    def _erase_summary(self, removed: dict[str, int]) -> str:
+        labels = dict(ERASE_OPTIONS)
+        parts = [f"{tr(labels.get(key, key))}: {count}" for key, count in removed.items() if count]
+        if not parts:
+            return tr("No había datos que borrar")
+        return tr("Eliminado — ") + ", ".join(parts)
+
+    def _clear_radio_data(self) -> int:
+        if self._player.is_stream:
+            self._on_radio_stop()  # solo se detiene si estaba sonando una emisora
+        try:
+            found = json.loads(self._settings.radio_found or "[]")
+            custom = json.loads(self._settings.radio_stations or "[]")
+            removed = len(found) + len(custom)
+        except (TypeError, ValueError):
+            removed = 0
+        self._settings.radio_found = "[]"
+        self._settings.radio_stations = "[]"
+        self._settings.radio_overrides = "{}"
+        self._settings.radio_hidden = "[]"
+        self._settings.last_radio_station = None
+        self._radio_station = None
+        return removed
+
+    @staticmethod
+    def _delete_data_files(directory: Path, patterns: tuple[str, ...]) -> int:
+        if not directory.is_dir():
+            return 0
+        removed = 0
+        for pattern in patterns:
+            for path in directory.glob(pattern):
+                try:
+                    path.unlink()
+                    removed += 1
+                except OSError as exc:
+                    logger.warning("No se pudo borrar %s: %s", path, exc)
+        return removed
 
     def _on_apply_language(self, code: str) -> None:
         language = str(code).strip().lower()
@@ -1786,6 +2243,9 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, self._restart_app)
 
     def _restart_app(self) -> None:
+        if getattr(self, "_restarting", False):
+            return  # ya se está reiniciando (evita dos procesos a la vez)
+        self._restarting = True
         program = sys.executable
         if getattr(sys, "frozen", False):  # binario de PyInstaller
             args = list(sys.argv[1:])
@@ -1800,7 +2260,9 @@ class MainWindow(QMainWindow):
     ) -> None:
         reload_themes()
         self._populate_theme_menu()
-        self._apply_theme_id(str(theme_id))
+        # El tema nunca se aplica en caliente: se guarda en la RAM y se
+        # reinicia la app (ver _change_theme).
+        self._change_theme(str(theme_id))
         self._settings.spectrum_zones = zones
         self._spectrum.set_zones(zones)
         if bool(spectrum) != self._action_show_spectrum.isChecked():
@@ -1855,6 +2317,38 @@ class MainWindow(QMainWindow):
         self._settings.audio_device = device
         self._player.set_audio_device(device)
         self.statusBar().showMessage(tr("Salida de audio actualizada"), ERROR_TIMEOUT_MS)
+
+    # ------------------------------------------------------- actualizaciones
+    def _on_check_updates(self) -> None:
+        if self._update_check_worker is not None:
+            return
+        self.statusBar().showMessage(tr("Buscando actualizaciones…"), 0)
+        worker = ReleaseCheckWorker(self)
+        self._update_check_worker = worker
+        worker.update_found.connect(self._on_update_found)
+        worker.no_update.connect(self._on_no_update)
+        worker.failed.connect(self._on_update_failed)
+        worker.finished.connect(worker.deleteLater)
+        worker.start()
+
+    def _on_update_found(self, release: dict) -> None:
+        self._update_check_worker = None
+        dialog = UpdateDialog(release, self)
+        dialog.exec()
+
+    def _on_no_update(self, current: str) -> None:
+        self._update_check_worker = None
+        self.statusBar().showMessage(
+            tr("Estás al día: PyAmp {version} es la última versión.").format(version=current),
+            ERROR_TIMEOUT_MS,
+        )
+
+    def _on_update_failed(self, message: str) -> None:
+        self._update_check_worker = None
+        self.statusBar().showMessage(
+            tr("No se pudo comprobar si hay actualizaciones: {error}").format(error=message),
+            ERROR_TIMEOUT_MS,
+        )
 
     def _apply_notification_settings(self, enabled: bool) -> None:
         self._settings.notifications_enabled = enabled
@@ -1911,6 +2405,8 @@ class MainWindow(QMainWindow):
     def _on_toggle_spectrum(self, checked: bool) -> None:
         self._settings.show_spectrum = checked
         self._spectrum.setVisible(checked)
+        # Sin espectrograma visible la cabecera no se agranda en fullscreen.
+        self._sync_fullscreen_layout()
         if checked:
             self._spectrum.set_playing(self._player.state == STATE_PLAYING)
         else:
@@ -1925,7 +2421,7 @@ class MainWindow(QMainWindow):
         self._settings.show_cover = checked
         self._cover_label.setVisible(checked)
         if checked and self._radio_station is not None:
-            self._show_station_badge(self._radio_station.name)
+            self._refresh_station_visual()
         self.statusBar().showMessage(
             tr("Imagen visible") if checked else tr("Imagen oculta"), ERROR_TIMEOUT_MS
         )
@@ -1940,7 +2436,7 @@ class MainWindow(QMainWindow):
             action = QAction(theme.name, self)
             action.setCheckable(True)
             action.setData(theme.id)
-            action.triggered.connect(lambda checked=False, tid=theme.id: self._apply_theme_id(tid))
+            action.triggered.connect(lambda checked=False, tid=theme.id: self._change_theme(tid))
             self._theme_group.addAction(action)
             self._themes_menu.addAction(action)
             self._theme_actions[theme.id] = action
@@ -1950,6 +2446,23 @@ class MainWindow(QMainWindow):
 
     def _apply_theme_id(self, theme_id: str) -> None:
         self._apply_theme(get_theme(theme_id), save=True)
+
+    def _change_theme(self, theme_id: str) -> None:
+        """Cambia de tema reiniciando PyAmp: nunca en caliente.
+
+        Aplicarlo en caliente dejaba la interfaz a medias (colores y tamaños
+        de botones sin sincronizar). El tema elegido se guarda en la RAM
+        (ver ``app/core/pending_theme.py``), la app se reinicia y al volver
+        ya entra con él, limpio; el temporal se borra al arrancar.
+        """
+        theme_id = str(theme_id or "").strip()
+        if not theme_id or theme_id == self._settings.theme_id:
+            return
+        save_pending_theme(theme_id)
+        self._settings.theme_id = theme_id
+        self.statusBar().showMessage(tr("Aplicando tema… PyAmp se reiniciará"), 3000)
+        # Tiempo a que el diálogo/acción termine de cerrarse antes de salir.
+        QTimer.singleShot(400, self._restart_app)
 
     def _apply_theme(self, theme: Theme, *, save: bool = True) -> None:
         self._theme = theme
@@ -1968,7 +2481,7 @@ class MainWindow(QMainWindow):
         if save:
             self._settings.theme_id = theme.id
         if self._radio_station is not None:
-            self._show_station_badge(self._radio_station.name)
+            self._refresh_station_visual()
         logger.info("Tema aplicado: %s (%s)", theme.name, theme.id)
 
     # ------------------------------------------------- 0.1.6: aleatorio/repetir
@@ -2016,18 +2529,87 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- historial
     def _on_show_history(self) -> None:
-        ready = datetime.now().day == 1
+        # Con la llave de administrador desbloqueada no hay espera: el
+        # ranking del mes se ve al instante («lo que tarda tiempo»).
+        unlocked = bool(getattr(self, "_admin_unlocked", False))
+        ready = datetime.now().day == 1 or unlocked
         entries = self._library.monthly_top(previous_month_key(), 10) if ready else []
         searches = self._library.search_history()
+        try:
+            downloads = self._library.download_history()
+        except Exception:  # noqa: BLE001 - la ventana no debe romperse
+            downloads = []
         window = HistoryWindow(
             entries,
-            ready=ready and bool(entries),
+            ready=ready,
             searches=searches,
+            downloads=downloads,
             parent=self,
         )
         window.delete_requested.connect(self._on_history_delete_search)
+        window.delete_download_requested.connect(self._on_history_delete_download)
         window.download_requested.connect(self._on_download_search)
+        window.clear_searches_requested.connect(self._on_clear_searches)
+        window.clear_downloads_requested.connect(self._on_clear_downloads)
+        window.clear_history_requested.connect(self._on_clear_history)
         window.exec()
+
+    def _on_history_delete_download(self, download_id: int) -> None:
+        try:
+            removed = self._library.delete_download(download_id)
+        except Exception as exc:  # noqa: BLE001 - la ventana no debe romperse
+            logger.warning("No se pudo eliminar la descarga: %s", exc)
+            self.statusBar().showMessage(
+                tr("No se pudo eliminar la descarga: {error}").format(error=exc),
+                ERROR_TIMEOUT_MS,
+            )
+            return
+        self.statusBar().showMessage(
+            tr("Descarga eliminada") if removed else tr("La descarga ya no existía"),
+            ERROR_TIMEOUT_MS,
+        )
+
+    def _on_clear_searches(self) -> None:
+        try:
+            removed = self._library.clear_search_history()
+        except Exception as exc:  # noqa: BLE001 - la ventana no debe romperse
+            logger.warning("No se pudieron eliminar las búsquedas: %s", exc)
+            self.statusBar().showMessage(
+                tr("No se pudieron eliminar las búsquedas: {error}").format(error=exc),
+                ERROR_TIMEOUT_MS,
+            )
+            return
+        self.statusBar().showMessage(
+            tr("{count} búsquedas eliminadas").format(count=removed), ERROR_TIMEOUT_MS
+        )
+
+    def _on_clear_downloads(self) -> None:
+        try:
+            removed = self._library.clear_downloads()
+        except Exception as exc:  # noqa: BLE001 - la ventana no debe romperse
+            logger.warning("No se pudieron eliminar las descargas: %s", exc)
+            self.statusBar().showMessage(
+                tr("No se pudieron eliminar las descargas: {error}").format(error=exc),
+                ERROR_TIMEOUT_MS,
+            )
+            return
+        self.statusBar().showMessage(
+            tr("{count} descargas eliminadas").format(count=removed), ERROR_TIMEOUT_MS
+        )
+
+    def _on_clear_history(self) -> None:
+        try:
+            removed = self._library.clear_play_history()
+        except Exception as exc:  # noqa: BLE001 - la ventana no debe romperse
+            logger.warning("No se pudo borrar el historial: %s", exc)
+            self.statusBar().showMessage(
+                tr("No se pudo borrar el historial: {error}").format(error=exc),
+                ERROR_TIMEOUT_MS,
+            )
+            return
+        self.statusBar().showMessage(
+            tr("{count} reproducciones borradas").format(count=removed), ERROR_TIMEOUT_MS
+        )
 
     def _on_history_delete_search(self, search_id: int) -> None:
         try:
@@ -2062,16 +2644,31 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------ 0.1.6: editor de letras
     def _on_edit_lyrics(self) -> None:
-        track = self._selected_track()
-        if track is None or not track.path:
+        track = self._player.current_track
+        if track is None or not track.path or "://" in track.path:
             self.statusBar().showMessage(
-                tr("Selecciona una canción para editar su letra (o reproduce una)"),
+                tr("Reproduce una canción para editar su letra"),
                 ERROR_TIMEOUT_MS,
             )
             return
-        dialog = LyricsEditorDialog(track, self)
+        self._open_lyrics_editor(track)
+
+    def _open_lyrics_editor(self, track: Track) -> None:
+        if not track.path or "://" in track.path:
+            return
+        dialog = LyricsEditorDialog(track, self, player=self._player)
         dialog.lyrics_saved.connect(self._on_lyrics_saved)
         dialog.exec()
+
+    def _on_edit_metadata_current(self) -> None:
+        track = self._player.current_track
+        if track is None or not track.path or "://" in track.path:
+            self.statusBar().showMessage(
+                tr("Reproduce una canción para editar su metadata"),
+                ERROR_TIMEOUT_MS,
+            )
+            return
+        self._edit_track_metadata(track)
 
     def _selected_track(self) -> Track | None:
         current = self._stacked.currentWidget()
@@ -2240,6 +2837,23 @@ class MainWindow(QMainWindow):
             return
         window.sync_position(self._player.position_ms())
 
+    def _sync_playback_ui(self) -> None:
+        # Sincroniza barra y letra directamente desde el reproductor. Sirve de
+        # red de seguridad cuando position_changed no llega (p. ej. al saltar
+        # desde la letra o al cambiar de escritorio).
+        self._sync_seek_bar()
+        self._sync_lyrics_position()
+
+    def _sync_seek_bar(self) -> None:
+        if self._player.state == STATE_STOPPED or self._slider_seek.isSliderDown():
+            return
+        position = self._player.position_ms()
+        if position < 0:
+            return
+        if self._slider_seek.value() != position:
+            self._slider_seek.setValue(position)
+            self._update_time_label(position)
+
     def _on_manual_lyrics_search(self, title: str, artist: str) -> None:
         current = self._player.current_track
         if current is None or not current.path or "://" in current.path:
@@ -2271,6 +2885,8 @@ class MainWindow(QMainWindow):
                 on_quit=self._quit_requested.emit,
                 on_shuffle_changed=self._shuffle_requested.emit,
                 on_repeat_changed=self._repeat_requested.emit,
+                on_next=self._mpris_next_requested.emit,
+                on_previous=self._mpris_prev_requested.emit,
             )
             adapter.start()
             self._mpris = adapter
@@ -2393,6 +3009,119 @@ class MainWindow(QMainWindow):
             self._button_mute.blockSignals(False)
             self._update_mute_icon(True)
 
+    def showEvent(self, event: object) -> None:  # noqa: N802
+        # Al mostrarse (también si la ventana arranca maximizada)
+        # hay que sincronizar: changeEvent aún no ha llegado.
+        self._sync_fullscreen_layout()
+        super().showEvent(event)  # type: ignore[arg-type]
+        if not self._auto_scan_done:
+            self._auto_scan_done = True
+            if self._settings.auto_scan_on_start and self._settings.library_folders:
+                # Se lanza tras el primer repintado: no debe frenar el arranque.
+                QTimer.singleShot(250, self._auto_scan_saved_folders)
+
+    def _auto_scan_saved_folders(self) -> None:
+        """Escaneo automático de las carpetas guardadas (al abrir la app).
+
+        A diferencia de «Archivo → Escanear biblioteca» nunca abre el
+        selector de carpetas: si no hay nada guardado no hace nada.
+        """
+        if self._scanner is not None and self._scanner.isRunning():
+            return
+        folders = [
+            folder
+            for folder in self._settings.library_folders
+            if Path(folder).expanduser().is_dir()
+        ]
+        if not folders:
+            return
+        self._scan_queue = list(folders)
+        self._start_next_scan()
+
+    def changeEvent(self, event: QEvent) -> None:  # noqa: N802
+        if event.type() == QEvent.Type.WindowStateChange:
+            self._sync_fullscreen_layout()
+        super().changeEvent(event)
+
+    def resizeEvent(self, event: object) -> None:  # noqa: N802
+        super().resizeEvent(event)  # type: ignore[arg-type]
+        # El tope de la cabecera depende de la altura: si cambia (rotación de
+        # pantalla, maximizar en otro monitor) hay que recalcularlo.
+        if getattr(self, "_header_panel", None) is not None and self._is_big_window():
+            self._apply_header_cap()
+
+    def _is_big_window(self) -> bool:
+        """¿Ventana grande? (maximizada o pantalla completa)."""
+        return bool(self.isMaximized() or self.isFullScreen())
+
+    def _apply_header_cap(self) -> None:
+        """Tope de alto de la cabecera: como mucho ~1/3 de la ventana.
+
+        Sin este tope, al maximizar el espectrograma se comía media pantalla
+        (el «fallo grave» de Alt+F11: barras gigantes y lista aplastada).
+        """
+        header = getattr(self, "_header_panel", None)
+        if header is None:
+            return
+        if not self._is_big_window():
+            header.setMaximumHeight(MAX_WIDGET_WIDTH)  # sin tope
+            return
+        central = self.centralWidget()
+        height = central.height() if central is not None else self.height()
+        header.setMaximumHeight(max(MIN_BIG_HEADER_PX, height // 3))
+
+    def _sync_fullscreen_layout(self) -> None:
+        """Ventana grande: la cabecera crece (con tope) y la rellena el espectro.
+
+        Las 11 barras son las mismas; solo cambia el tamaño. En ventana normal
+        vuelve el aspecto histórico (espectro de 120 px, sin tocar el ancho de
+        la columna de texto).
+        """
+        top_row = getattr(self, "_top_row", None)
+        if top_row is None:
+            return
+        item = top_row.itemAt(self._spectrum_index)
+        if item is None:
+            return
+        big = self._is_big_window() and bool(self._settings.show_spectrum)
+        self._apply_header_cap()
+        action = getattr(self, "_action_fullscreen", None)
+        if action is not None:
+            # setChecked no emite triggered, así que no se reentra aquí.
+            action.setChecked(self._is_big_window())
+        # Altura: el sobrante de la ventana se reparte entre cabecera y lista.
+        self._central_layout.setStretch(self._header_index, 1 if big else 0)
+        # Dentro de la cabecera, el sobrante de alto va a la fila de arriba.
+        self._header_v.setStretch(self._top_row_index, 1 if big else 0)
+        # Ancho: la columna de texto (peso 1) conserva lo que necesita y el
+        # espectrograma se queda con el resto del sobrante.
+        self._top_row.setStretch(self._spectrum_index, FULLSCREEN_SPECTRUM_STRETCH if big else 0)
+        spectrum = self._spectrum
+        if big:
+            item.setAlignment(Qt.AlignmentFlag(0))  # rellena el alto de la fila
+            spectrum.setMinimumWidth(SPECTRUM_WIDTH_PX)
+            spectrum.setMaximumWidth(MAX_WIDGET_WIDTH)
+            spectrum.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        else:
+            item.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+            spectrum.setFixedWidth(SPECTRUM_WIDTH_PX)
+        self._central_layout.invalidate()
+        self._header_v.invalidate()
+        self._top_row.invalidate()
+
+    def _on_toggle_fullscreen(self, checked: bool) -> None:
+        """Alterna la ventana grande desde el menú Ver (Alt+F11).
+
+        Maximiza (no pantalla completa): siguen visibles los botones de
+        minimizar/maximizar/cerrar y la barra de tareas del escritorio.
+        """
+        if checked:
+            self.showMaximized()
+        else:
+            self.showNormal()
+        # changeEvent llega después; por si acaso el estado queda alineado ya.
+        self._sync_fullscreen_layout()
+
     def closeEvent(self, event: object) -> None:
         if not self._factory_reset_pending:
             self._save_playback_state()
@@ -2414,6 +3143,8 @@ class MainWindow(QMainWindow):
             self._lyrics_search.wait(1000)
         if self._radio_song_search is not None and self._radio_song_search.isRunning():
             self._radio_song_search.wait(8000)
+        if self._art_worker is not None and self._art_worker.isRunning():
+            self._art_worker.wait(5000)
         for worker in list(self._download_workers):
             if worker.isRunning() and not worker.wait(15000):
                 logger.warning("Descarga aún en curso al cerrar; se deja terminar el proceso")
@@ -2427,5 +3158,19 @@ class MainWindow(QMainWindow):
             self._notifier.close_all()
         self._player.shutdown()
         self._library.close()
+        self._compress_on_exit()
         logger.info("Ventana cerrada; estado guardado")
         super().closeEvent(event)  # type: ignore[arg-type]
+
+    def _compress_on_exit(self) -> None:
+        """Reductor de espacio en disco: comprime al salir (activo por defecto)."""
+        if not self._settings.disk_saver:
+            return
+        try:
+            freed = compress_app_data()
+            freed += compress_project()
+        except Exception as exc:  # noqa: BLE001 - el cierre no puede fallar
+            logger.warning("Reductor de espacio: %s", exc)
+            return
+        if freed:
+            logger.info("Reductor de espacio: %s liberados", human_size(freed))

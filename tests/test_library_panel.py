@@ -303,10 +303,11 @@ def songs(qapp: QApplication, db: LibraryDatabase) -> SongsTable:
 
 def test_songs_table_columns_and_rows(songs: SongsTable) -> None:
     model = songs.model
-    assert model.columnCount() == 4
+    assert model.columnCount() == 5
     assert model.rowCount() == 3
     assert model.headerData(0, Qt.Orientation.Horizontal) == "Nombre"
-    assert model.headerData(3, Qt.Orientation.Horizontal) == "★"
+    assert model.headerData(3, Qt.Orientation.Horizontal) == "Creación"
+    assert model.headerData(4, Qt.Orientation.Horizontal) == "★"
     # La vista usa el proxy (orden + filtro), no el modelo directamente.
     assert songs.view.model() is songs.proxy
 
@@ -1087,6 +1088,73 @@ def test_lyrics_editor_edits_existing_sidecar(qapp: QApplication, tmp_path: Path
 
     assert dialog.target_path == sidecar
     assert "[00:03]Original" in dialog._editor.toPlainText()  # noqa: SLF001 - tests
+
+
+def test_lyrics_editor_lines_are_buttons_and_close_applies_temp(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QPushButton
+
+    import app.ui.lyrics_editor as editor_module
+
+    assert editor_module.stamp_line("Hola", 65_000) == "[01:05]Hola"
+    assert editor_module.stamp_line("[00:10] Hola", 65_000) == "[01:05]Hola"
+    assert editor_module.format_clock(65_000) == "01:05"
+
+    lyrics_dir = tmp_path / "letras"
+    monkeypatch.setattr(editor_module, "LYRICS_DIR", lyrics_dir)
+    audio = tmp_path / "tema-sincro.mp3"
+    audio.write_bytes(b"")
+
+    dialog = editor_module.LyricsEditorDialog(Track(path=str(audio), title="Tema"))
+    dialog._editor.setPlainText(
+        "Primera línea\nSegunda línea\n\nTercera línea"
+    )  # noqa: SLF001 - tests
+    dialog._refresh_lines()  # noqa: SLF001 - tests
+
+    labels = [button.text() for button in dialog.findChildren(QPushButton)]
+    assert "Primera línea" in labels
+    assert "Segunda línea" in labels
+    assert "Tercera línea" in labels
+    # Sin reproductor no se puede reproducir desde el editor.
+    play = next(
+        button for button in dialog.findChildren(QPushButton) if button.text().startswith("▶")
+    )
+    assert not play.isEnabled()
+
+    # Cerrar la ventana hace que la letra temporal sustituya al original.
+    dialog.done(0)
+    assert dialog.target_path.is_file()
+    assert "Primera línea" in dialog.target_path.read_text(encoding="utf-8")
+    assert not dialog.temp_path.exists()
+
+
+def test_lyrics_editor_activates_hold_at_end_with_player(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.ui.lyrics_editor as editor_module
+    from app.core.player import Player
+    from app.core.settings import Settings
+
+    lyrics_dir = tmp_path / "letras-hold"
+    monkeypatch.setattr(editor_module, "LYRICS_DIR", lyrics_dir)
+    audio = tmp_path / "tema-hold.mp3"
+    audio.write_bytes(b"")
+
+    player = Player(settings=Settings(tmp_path / "hold.conf"))
+    try:
+        assert player.hold_at_end is False
+        dialog = editor_module.LyricsEditorDialog(
+            Track(path=str(audio), title="Tema"), player=player
+        )
+        # Mientras se edita la letra, al terminar la canción no se pasa a la siguiente.
+        assert player.hold_at_end is True
+        assert dialog._button_play.isEnabled()  # noqa: SLF001 - tests
+
+        dialog.done(0)
+        assert player.hold_at_end is False
+    finally:
+        player.shutdown()
 
 
 # ------------------------------------------- espectro: captura y privacidad

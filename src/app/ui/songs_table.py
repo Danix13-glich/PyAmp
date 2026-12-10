@@ -35,8 +35,8 @@ logger = logging.getLogger(__name__)
 #: Retardo del filtro de búsqueda (evita recalcular por tecla).
 SEARCH_DEBOUNCE_MS = 300
 
-COLUMN_NAME, COLUMN_DURATION, COLUMN_ARTIST, COLUMN_FAVORITE = range(4)
-HEADERS = ("Nombre", "Duración", "Artista", "★")
+COLUMN_NAME, COLUMN_DURATION, COLUMN_ARTIST, COLUMN_CREATED, COLUMN_FAVORITE = range(5)
+HEADERS = ("Nombre", "Duración", "Artista", "Creación", "★")
 
 #: Rol de ordenación: valor comparable de cada columna (str/ int).
 SORT_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -51,6 +51,15 @@ ACTION_UNHIDE = "unhide"
 ACTION_RENAME = "rename"
 ACTION_DELETE = "delete"
 ACTION_EDIT_METADATA = "edit_metadata"
+ACTION_EDIT_LYRICS = "edit_lyrics"
+
+
+def created_date(track: Track) -> str:
+    """Fecha de creación del registro (aaaa-mm-dd) para la columna Creación."""
+    added = str(track.added_at or "").strip()
+    if not added:
+        return "—"
+    return added[:10]
 
 
 class SongsTableModel(QAbstractTableModel):
@@ -109,15 +118,22 @@ class SongsTableModel(QAbstractTableModel):
                 return format_time(track.duration_ms) if track.duration_ms > 0 else "—"
             if column == COLUMN_ARTIST:
                 return track.display_artist
+            if column == COLUMN_CREATED:
+                return created_date(track)
             if column == COLUMN_FAVORITE:
                 return "★" if track.is_favorite else ""
         elif role == Qt.ItemDataRole.ToolTipRole:
+            if column == COLUMN_CREATED and track.added_at:
+                return tr("Añadida el {date}").format(date=track.added_at)
             return track.path
         elif role == SORT_ROLE:
             if column == COLUMN_DURATION:
                 return track.duration_ms
             if column == COLUMN_ARTIST:
                 return track.display_artist.casefold()
+            if column == COLUMN_CREATED:
+                # ISO (aaaa-mm-dd): ordena cronológicamente como texto.
+                return str(track.added_at or "")
             if column == COLUMN_FAVORITE:
                 return 1 if track.is_favorite else 0
             name = track.display_title.casefold()
@@ -177,6 +193,7 @@ class SongsTable(QWidget):
         self._view.setColumnWidth(COLUMN_NAME, 320)
         self._view.setColumnWidth(COLUMN_DURATION, 80)
         self._view.setColumnWidth(COLUMN_ARTIST, 220)
+        self._view.setColumnWidth(COLUMN_CREATED, 96)
         self._view.setColumnWidth(COLUMN_FAVORITE, 32)
         self._view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._view.customContextMenuRequested.connect(self._on_context_menu)
@@ -269,9 +286,7 @@ class SongsTable(QWidget):
                     tr("Aún no hay favoritas — marca ★ en la vista Canciones")
                 )
             else:
-                self._empty_label.setText(
-                    tr("Biblioteca vacía — «Archivo → Escanear carpeta en biblioteca...»")
-                )
+                self._empty_label.setText(tr("Biblioteca vacía — «Archivo → Escanear biblioteca»"))
             self._empty_label.show()
         else:
             self._empty_label.hide()
@@ -314,6 +329,10 @@ class SongsTable(QWidget):
         action_metadata = menu.addAction(tr("Editar metadata"))
         action_metadata.triggered.connect(
             lambda: self.action_requested.emit(ACTION_EDIT_METADATA, track)
+        )
+        action_lyrics = menu.addAction(tr("Editar letra"))
+        action_lyrics.triggered.connect(
+            lambda: self.action_requested.emit(ACTION_EDIT_LYRICS, track)
         )
         menu.addSeparator()
         action_delete = menu.addAction(tr("Eliminar"))

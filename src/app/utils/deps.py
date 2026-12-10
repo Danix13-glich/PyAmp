@@ -18,6 +18,8 @@ _BASE_REQUIREMENTS = (
     ("mutagen", "mutagen"),
     ("numpy", "numpy"),
     ("requests", "requests"),
+    ("certifi", "certifi"),
+    ("yt_dlp", "yt-dlp"),
 )
 
 

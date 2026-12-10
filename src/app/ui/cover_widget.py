@@ -43,6 +43,16 @@ def station_badge(name: str, size: int, accent: str, text_color: str) -> QPixmap
     return pixmap
 
 
+def save_station_placeholder(name: str, accent: str, text_color: str, path: Path) -> bool:
+    """Guarda el rótulo de reserva de la emisora como foto (carátula local)."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pixmap = station_badge(name, 512, accent, text_color)
+        return pixmap.save(str(path))
+    except Exception:  # noqa: BLE001 - un icono no debe tumbar la app
+        return False
+
+
 class CoverLabel(QLabel):
 
     def __init__(self, parent: QWidget | None = None) -> None:

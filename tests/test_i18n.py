@@ -162,8 +162,8 @@ def test_english_translates_table_headers(qapp: QApplication, tmp_path: Path) ->
     try:
         table = SongsTable(database)
         headers = [
-            table.model.headerData(section, Qt.Orientation.Horizontal) for section in range(4)
+            table.model.headerData(section, Qt.Orientation.Horizontal) for section in range(5)
         ]
-        assert headers == ["Name", "Duration", "Artist", "★"]
+        assert headers == ["Name", "Duration", "Artist", "Created", "★"]
     finally:
         database.close()

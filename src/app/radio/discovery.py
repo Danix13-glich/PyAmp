@@ -13,7 +13,7 @@ from app.library.models import RadioStation
 logger = logging.getLogger(__name__)
 
 #: Identificador que se envía a las APIs (buena práctica en radio-browser).
-USER_AGENT = "PyAmp/0.2.5 (+https://github.com/Danix13-glich/PyAmp)"
+USER_AGENT = "PyAmp/0.2.6 (+https://github.com/Danix13-glich/PyAmp)"
 
 #: Servicios de geolocalización por IP, en orden de preferencia.
 GEO_URLS = (
@@ -81,7 +81,10 @@ def parse_stations(payload: Any, *, limit: int = 60) -> list[RadioStation]:
         if isinstance(tags, str) and tags.strip():
             genre = tags.split(",")[0].strip()
         country = str(item.get("country") or "").strip()
-        stations.append(RadioStation(name=name, url=url, genre=genre, country=country))
+        favicon = str(item.get("favicon") or "").strip()
+        stations.append(
+            RadioStation(name=name, url=url, genre=genre, country=country, favicon=favicon)
+        )
         if len(stations) >= limit:
             break
     return stations

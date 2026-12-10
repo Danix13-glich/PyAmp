@@ -25,6 +25,7 @@
 - SQLite library: scan folders, search and browse songs.
 - Favorites with their own view.
 - Online radio: stations found from your location and those you add manually (name and URL).
+- Downloads: search YouTube or paste a link, preview before downloading and save as M4A or MP3 (powered by free, open-source yt-dlp).
 - Real FFT spectrum in the header (numpy + QPainter).
 - Synced `.lrc` lyrics and a lyrics editor.
 - Native desktop notification on every track change.
@@ -101,7 +102,7 @@ python main.py
 
 - **File → Open file(s) / Open folder** to play.
 - **File → Scan folder into library** to add music to the catalog.
-- **View → Songs / Favorites / Online radio** (`Ctrl+1`, `Ctrl+2`, `Ctrl+3`).
+- **View → Songs / Favorites / Online radio / Downloads** (`Ctrl+1`, `Ctrl+2`, `Ctrl+3`, `Ctrl+4`).
 - **Settings** (`Ctrl+,`) for language, notifications, theme and shortcuts.
 
 ## Notifications

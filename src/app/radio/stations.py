@@ -182,11 +182,12 @@ def _station_from_dict(item: object) -> RadioStation | None:
         url=url,
         genre=str(item.get("genre", "")).strip(),
         country=str(item.get("country", "")).strip(),
+        favicon=str(item.get("favicon", "")).strip(),
     )
 
 
 def _clean(station: RadioStation) -> RadioStation:
-    return RadioStation(station.name, station.url, station.genre, station.country)
+    return RadioStation(station.name, station.url, station.genre, station.country, station.favicon)
 
 
 def _as_dict(station: RadioStation) -> dict[str, str]:
@@ -195,4 +196,5 @@ def _as_dict(station: RadioStation) -> dict[str, str]:
         "url": station.url,
         "genre": station.genre,
         "country": station.country,
+        "favicon": station.favicon,
     }

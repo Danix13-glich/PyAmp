@@ -123,6 +123,44 @@ class ScannerThread(QThread):
         )
 
 
+class ImportTrackThread(QThread):
+    """Añade una sola canción descargada a la biblioteca (sin tocar el resto)."""
+
+    import_finished = Signal(str)
+    import_error = Signal(str)
+
+    def __init__(self, db_path: str, file_path: str, parent: Any = None) -> None:
+        super().__init__(parent)
+        self._db_path = str(db_path)
+        self._file_path = str(file_path)
+
+    def run(self) -> None:
+        conn = None
+        ok = False
+        try:
+            path = Path(self._file_path).expanduser()
+            if not path.is_file():
+                raise ValueError(f"Archivo no encontrado: {self._file_path}")
+            resolved = str(path.resolve())
+            stat = path.stat()
+            track = _read_track(path, resolved, int(stat.st_mtime), int(stat.st_size))
+            if track is None:
+                raise ValueError(f"No se pudieron leer los metadatos de {path.name}")
+            conn = open_connection(self._db_path)
+            ensure_schema(conn)
+            upsert_track(conn, track, commit=True)
+            ok = True
+        except Exception as exc:  # noqa: BLE001 - un fallo no debe tumbar la app
+            logger.error("Importación falló: %s", exc)
+            self.import_error.emit(str(exc))
+        finally:
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+        if ok:
+            self.import_finished.emit(self._file_path)
+
+
 def _track_states(conn: Any) -> dict[str, tuple[int | None, int | None]]:
     rows = conn.execute("SELECT path, file_mtime, file_size FROM tracks").fetchall()
     return {row["path"]: (row["file_mtime"], row["file_size"]) for row in rows}

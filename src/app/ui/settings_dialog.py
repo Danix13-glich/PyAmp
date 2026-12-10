@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import logging
 import platform
 import sys
+from pathlib import Path
 
 from PySide6 import __version__ as pyside_version
-from PySide6.QtCore import Qt, Signal, qVersion
+from PySide6.QtCore import Qt, QThread, Signal, qVersion
 from PySide6.QtGui import QColor, QKeySequence
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -12,7 +14,9 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QKeySequenceEdit,
@@ -28,6 +32,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.audio.outputs import list_audio_sinks
+from app.core.dx1 import DX1_SUFFIX
 from app.core.settings import (
     MAX_WINDOW_HEIGHT,
     MAX_WINDOW_WIDTH,
@@ -47,7 +52,22 @@ from app.themes import (
     rename_custom_theme,
 )
 from app.ui.install_dialog import InstallDialog
+from app.utils.disk_saver import (
+    compress_app_data,
+    compress_project,
+    dir_size,
+    heavy_report,
+    human_size,
+    pending_archives,
+    project_report,
+    remove_heavy,
+    restore_app_data,
+    restore_project,
+)
 from app.utils.installer import is_frozen, is_installed_application, remove_installer
+from app.utils.paths import COVERS_DIR, LYRICS_DIR
+
+logger = logging.getLogger(__name__)
 
 #: Valor centinela del combo de temas para «crear uno nuevo».
 CREATE_THEME_SENTINEL = "__create_theme__"
@@ -61,6 +81,8 @@ SHORTCUT_LABELS: dict[str, str] = {
     "view_canciones": "Ver: Canciones",
     "view_favoritos": "Ver: Favoritos",
     "view_radio": "Ver: Radio",
+    "view_downloads": "Ver: Descargas",
+    "fullscreen": "Ventana grande",
     "open_files": "Abrir archivo(s)",
     "open_folder": "Abrir carpeta",
     "load_playlist": "Cargar playlist",
@@ -89,6 +111,44 @@ MEDIA_SHORTCUT_LABELS: dict[str, str] = {
 #: Tamaño mínimo del diálogo.
 DIALOG_MIN_SIZE = (620, 560)
 
+#: Datos que se pueden eliminar desde Ajustes → Avanzado (id, etiqueta).
+ERASE_OPTIONS: list[tuple[str, str]] = [
+    ("songs", "Canciones (biblioteca)"),
+    ("playlist", "Lista de reproducción"),
+    ("favorites", "Favoritos"),
+    ("radio", "Emisoras de radio"),
+    ("searches", "Búsquedas guardadas"),
+    ("played", "Historial de escuchadas"),
+    ("downloads", "Historial de descargas"),
+    ("playlists", "Listas guardadas (.m3u)"),
+    ("lyrics", "Letras guardadas"),
+    ("covers", "Carátulas descargadas"),
+]
+
+
+class DiskSaverWorker(QThread):
+    """Comprime o restaura los .zip en segundo plano (pesan cientos de MB)."""
+
+    done = Signal(int, int)  # bytes liberados, archivos restaurados
+
+    def __init__(self, mode: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._mode = mode
+
+    def run(self) -> None:  # noqa: D102 - hilo de trabajo
+        freed = 0
+        restored = 0
+        try:
+            if self._mode == "compress":
+                freed = compress_app_data() + compress_project()
+            elif self._mode == "purge":
+                freed = remove_heavy()
+            else:
+                restored = len(restore_app_data()) + restore_project()
+        except Exception as exc:  # noqa: BLE001 - el hilo no debe morir sin avisar
+            logger.warning("Reductor de espacio: %s", exc)
+        self.done.emit(freed, restored)
+
 
 def _distribution_kind() -> str:
     if not is_frozen():
@@ -112,6 +172,10 @@ class SettingsDialog(QDialog):
     apply_audio_device = Signal(str)
     test_notification = Signal()
     factory_reset = Signal()
+    erase_data = Signal(list)  # ids seleccionados en «Eliminar datos»
+    erase_main_data = Signal()  # botón rojo: radio + favoritos + canciones
+    export_dx1_requested = Signal(str)  # ruta elegida para exportar (.dx1)
+    import_dx1_requested = Signal(str)  # ruta elegida para importar (.dx1)
 
     def __init__(
         self,
@@ -125,7 +189,9 @@ class SettingsDialog(QDialog):
         self.setWindowTitle(tr("Ajustes de PyAmp"))
         self.setModal(True)
         self.setMinimumSize(*DIALOG_MIN_SIZE)
+        self._settings = settings
         self._media_shortcuts = settings.media_shortcuts
+        self._disk_worker: DiskSaverWorker | None = None
 
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
@@ -207,6 +273,41 @@ class SettingsDialog(QDialog):
         audio_form.addRow(tr("Salida de audio:"), audio_row)
         self._load_audio_devices(settings.audio_device)
         outer.addWidget(audio_group)
+
+        scan_group = QGroupBox(tr("Biblioteca"))
+        scan_form = QFormLayout(scan_group)
+        self._check_autoscan = QCheckBox(tr("Escanear las carpetas guardadas al abrir PyAmp"))
+        self._check_autoscan.setToolTip(
+            tr("Actualiza la biblioteca automáticamente en cada inicio de PyAmp.")
+        )
+        self._check_autoscan.setChecked(settings.auto_scan_on_start)
+        scan_form.addRow(self._check_autoscan)
+        outer.addWidget(scan_group)
+
+        dx1_group = QGroupBox(tr("Configuración (.dx1)"))
+        dx1_form = QFormLayout(dx1_group)
+        dx1_help = QLabel(
+            tr(
+                "Formato propio de PyAmp: guarda todo lo transportable (tema, idioma, "
+                "favoritos, emisoras, ubicaciones…) para llevarlo a otro equipo."
+            )
+        )
+        dx1_help.setWordWrap(True)
+        dx1_form.addRow(dx1_help)
+        dx1_row = QWidget()
+        dx1_layout = QHBoxLayout(dx1_row)
+        dx1_layout.setContentsMargins(0, 0, 0, 0)
+        self._button_export_dx1 = QPushButton(tr("Exportar…"))
+        self._button_export_dx1.setToolTip(tr("Guarda la configuración en un archivo .dx1"))
+        self._button_export_dx1.clicked.connect(self._on_export_dx1)
+        self._button_import_dx1 = QPushButton(tr("Importar…"))
+        self._button_import_dx1.setToolTip(tr("Restaura la configuración desde un archivo .dx1"))
+        self._button_import_dx1.clicked.connect(self._on_import_dx1)
+        dx1_layout.addWidget(self._button_export_dx1)
+        dx1_layout.addWidget(self._button_import_dx1)
+        dx1_layout.addStretch(1)
+        dx1_form.addRow(dx1_row)
+        outer.addWidget(dx1_group)
 
         info_group = QGroupBox(tr("Información"))
         info_form = QFormLayout(info_group)
@@ -484,6 +585,9 @@ class SettingsDialog(QDialog):
         media_layout.addWidget(self._button_reset_media, alignment=Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(media_group)
 
+        layout.addWidget(self._build_disk_saver())
+        layout.addWidget(self._build_erase_data())
+
         reset_group = QGroupBox(tr("Restaurar valores de fábrica"))
         reset_layout = QVBoxLayout(reset_group)
         hint = QLabel(
@@ -505,6 +609,217 @@ class SettingsDialog(QDialog):
         scroll.setWidget(content)
         outer.addWidget(scroll)
         return page
+
+    # ------------------------------------------------- reductor de espacio
+    def _build_disk_saver(self) -> QGroupBox:
+        group = QGroupBox(tr("Reductor de espacio en disco"))
+        layout = QVBoxLayout(group)
+        hint = QLabel(
+            tr(
+                "Comprime en .zip las cachés de desarrollo y los datos de PyAmp que "
+                "solo hacen falta mientras suena (carátulas y letras): al abrir la "
+                "app lo necesario se descomprime y, al cerrar, se vuelve a comprimir. "
+                "Las carpetas build y dist no se comprimen (son binarios ya "
+                "comprimidos): se pueden eliminar porque se regeneran al compilar."
+            )
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        self._check_disk_saver = QCheckBox(tr("Reductor de espacio en disco"))
+        self._check_disk_saver.setChecked(self._settings.disk_saver)
+        self._check_disk_saver.setToolTip(
+            tr("Activo por defecto: los .zip se preparan al salir de PyAmp.")
+        )
+        self._check_disk_saver.toggled.connect(self._on_disk_saver_toggled)
+        layout.addWidget(self._check_disk_saver)
+
+        self._label_saver_info = QLabel(self._saver_info_text())
+        self._label_saver_info.setWordWrap(True)
+        self._label_saver_info.setStyleSheet("color: #9e9ea6;")
+        layout.addWidget(self._label_saver_info)
+
+        buttons = QHBoxLayout()
+        self._button_saver_compress = QPushButton(tr("Comprimir ahora"))
+        self._button_saver_compress.clicked.connect(lambda: self._run_disk_saver("compress"))
+        buttons.addWidget(self._button_saver_compress)
+        self._button_saver_restore = QPushButton(tr("Restaurar archivos comprimidos"))
+        self._button_saver_restore.clicked.connect(lambda: self._run_disk_saver("restore"))
+        buttons.addWidget(self._button_saver_restore)
+        self._button_saver_purge = QPushButton(tr("Eliminar build y dist"))
+        self._button_saver_purge.setToolTip(tr("Se regeneran la próxima vez que compiles PyAmp."))
+        self._button_saver_purge.clicked.connect(self._on_purge_heavy)
+        buttons.addWidget(self._button_saver_purge)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+
+        self._label_saver_status = QLabel("")
+        self._label_saver_status.setWordWrap(True)
+        layout.addWidget(self._label_saver_status)
+        return group
+
+    def _saver_info_text(self) -> str:
+        parts: list[str] = []
+        report = project_report()
+        if report:
+            names = ", ".join(name for name, _size in report)
+            total = sum(size for _name, size in report)
+            parts.append(
+                tr("Cachés de desarrollo: {names} ({size})").format(
+                    names=names, size=human_size(total)
+                )
+            )
+        heavy = heavy_report()
+        if heavy:
+            names = ", ".join(name for name, _size in heavy)
+            total = sum(size for _name, size in heavy)
+            parts.append(
+                tr("Compilación: {names} ({size}) — se pueden eliminar").format(
+                    names=names, size=human_size(total)
+                )
+            )
+        pending = pending_archives()
+        if pending:
+            parts.append(tr("Ya comprimido: {names}").format(names=", ".join(pending)))
+        app_size = dir_size(COVERS_DIR) + dir_size(LYRICS_DIR)
+        if app_size:
+            parts.append(tr("Carátulas y letras: {size}").format(size=human_size(app_size)))
+        return "\n".join(parts) or tr("No hay nada grande que comprimir todavía.")
+
+    def _on_disk_saver_toggled(self, checked: bool) -> None:
+        self._settings.disk_saver = checked
+
+    def _on_purge_heavy(self) -> None:
+        heavy = heavy_report()
+        if not heavy:
+            self._label_saver_status.setText(tr("No hay carpetas de compilación"))
+            return
+        total = sum(size for _name, size in heavy)
+        answer = QMessageBox.warning(
+            self,
+            tr("Eliminar build y dist"),
+            tr(
+                "¿Eliminar las carpetas build y dist?\n\n"
+                "Se regeneran al compilar PyAmp. Ahorrarás {size}."
+            ).format(size=human_size(total)),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._run_disk_saver("purge")
+
+    def _run_disk_saver(self, mode: str) -> None:
+        if self._disk_worker is not None and self._disk_worker.isRunning():
+            return
+        self._button_saver_compress.setEnabled(False)
+        self._button_saver_restore.setEnabled(False)
+        self._button_saver_purge.setEnabled(False)
+        if mode == "compress":
+            status = tr("Comprimiendo…")
+        elif mode == "purge":
+            status = tr("Eliminando…")
+        else:
+            status = tr("Restaurando…")
+        self._label_saver_status.setText(status)
+        worker = DiskSaverWorker(mode, self)
+        worker.done.connect(self._on_disk_worker_done)
+        self._disk_worker = worker
+        worker.start()
+
+    def _on_disk_worker_done(self, freed: int, restored: int) -> None:
+        self._button_saver_compress.setEnabled(True)
+        self._button_saver_restore.setEnabled(True)
+        self._button_saver_purge.setEnabled(True)
+        if freed:
+            message = tr("Liberados {size}").format(size=human_size(freed))
+        elif restored:
+            message = tr("Restaurados {count} archivos").format(count=restored)
+        else:
+            message = tr("No había nada que hacer")
+        self._label_saver_status.setText(message)
+        self._label_saver_info.setText(self._saver_info_text())
+
+    # ----------------------------------------------------- eliminar datos
+    def _build_erase_data(self) -> QGroupBox:
+        group = QGroupBox(tr("Eliminar datos"))
+        layout = QVBoxLayout(group)
+        hint = QLabel(
+            tr(
+                "Marca lo que quieras borrar y pulsa el botón. "
+                "Tus archivos de música no se borran."
+            )
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(18)
+        self._erase_checks: dict[str, QCheckBox] = {}
+        for index, (key, label) in enumerate(ERASE_OPTIONS):
+            box = QCheckBox(tr(label))
+            self._erase_checks[key] = box
+            grid.addWidget(box, index // 2, index % 2)
+        layout.addLayout(grid)
+
+        buttons = QHBoxLayout()
+        self._button_erase_selected = QPushButton(tr("Eliminar lo seleccionado"))
+        self._button_erase_selected.clicked.connect(self._on_erase_selected)
+        buttons.addWidget(self._button_erase_selected)
+        self._button_erase_main = QPushButton(tr("Eliminar radio, favoritos y canciones"))
+        self._button_erase_main.setStyleSheet(
+            "QPushButton { background-color: #b3261e; color: #ffffff;"
+            " padding: 6px 14px; border-radius: 4px; }"
+            " QPushButton:hover { background-color: #d93025; }"
+            " QPushButton:pressed { background-color: #8c1d17; }"
+        )
+        self._button_erase_main.setToolTip(
+            tr("Borra de golpe los tres datos principales de PyAmp.")
+        )
+        self._button_erase_main.clicked.connect(self._on_erase_main)
+        buttons.addWidget(self._button_erase_main)
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+        return group
+
+    def _on_erase_selected(self) -> None:
+        selected = [key for key, box in self._erase_checks.items() if box.isChecked()]
+        if not selected:
+            QMessageBox.information(
+                self,
+                tr("Eliminar datos"),
+                tr("Marca al menos una casilla para borrar algo."),
+            )
+            return
+        labels = dict(ERASE_OPTIONS)
+        names = ", ".join(tr(labels[key]) for key in selected)
+        answer = QMessageBox.warning(
+            self,
+            tr("Eliminar datos"),
+            tr("¿Eliminar {items}?\n\nEsta acción no se puede deshacer.").format(items=names),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        for box in self._erase_checks.values():
+            box.setChecked(False)
+        self.erase_data.emit(selected)
+
+    def _on_erase_main(self) -> None:
+        answer = QMessageBox.warning(
+            self,
+            tr("Eliminar datos"),
+            tr(
+                "¿Eliminar las emisoras de radio, los favoritos y las canciones "
+                "de la biblioteca?\n\nEsta acción no se puede deshacer."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.erase_main_data.emit()
 
     def _reset_media_shortcuts(self) -> None:
         for shortcut_id, edit in self._media_shortcut_edits.items():
@@ -599,6 +914,27 @@ class SettingsDialog(QDialog):
         return page
 
     # --------------------------------------------------------------- señales
+    # ------------------------------------------------------------- .dx1
+    def _on_export_dx1(self) -> None:
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            tr("Exportar configuración"),
+            str(Path.home() / f"pyamp-configuracion{DX1_SUFFIX}"),
+            f"{tr('Configuración PyAmp')} (*{DX1_SUFFIX})",
+        )
+        if path:
+            self.export_dx1_requested.emit(path)
+
+    def _on_import_dx1(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            tr("Importar configuración"),
+            str(Path.home()),
+            f"{tr('Configuración PyAmp')} (*{DX1_SUFFIX})",
+        )
+        if path:
+            self.import_dx1_requested.emit(path)
+
     def _on_accepted(self) -> None:
         self.apply_language.emit(str(self._combo_language.currentData() or "es"))
         self.apply_settings.emit(self._check_enabled.isChecked())
@@ -618,6 +954,7 @@ class SettingsDialog(QDialog):
         self.apply_shortcuts.emit(self._collect_shortcuts())
         self.apply_media_shortcuts.emit(self._collect_media_shortcuts())
         self.apply_audio_device.emit(str(self._combo_audio_device.currentData() or ""))
+        self._settings.auto_scan_on_start = self._check_autoscan.isChecked()
         self.accept()
 
     def _resolve_theme_id(self) -> str:

@@ -29,15 +29,19 @@ KEY_SHOW_COVER = "ui/show_cover"
 KEY_SHOW_HIDDEN = "ui/show_hidden"
 KEY_THEME = "ui/theme"
 KEY_LANGUAGE = "ui/language"
+KEY_HEADER_ADAPT = "ui/header_adapt"
 KEY_SHORTCUTS = "shortcuts/custom"
 KEY_MEDIA_SHORTCUTS = "shortcuts/media"
 KEY_LIBRARY_FOLDERS = "library/folders"
+#: Escaneo automático de la biblioteca al abrir la app (Ajustes → General).
+KEY_AUTO_SCAN = "library/auto_scan_on_start"
 KEY_RADIO_STATIONS = "radio/stations"
 KEY_RADIO_OVERRIDES = "radio/overrides"
 KEY_RADIO_HIDDEN = "radio/hidden"
 KEY_RADIO_FOUND = "radio/found"
 KEY_RADIO_LAST = "radio/last"
 KEY_HISTORY_NOTIFIED = "history/notified_month"
+KEY_DISK_SAVER = "system/disk_saver"
 
 DEFAULT_VOLUME = 100
 
@@ -53,8 +57,17 @@ MAX_WINDOW_HEIGHT = 2160
 VIEW_CANCIONES = "canciones"
 VIEW_FAVORITOS = "favoritos"
 VIEW_RADIO = "radio"
-VIEW_MODES = {VIEW_CANCIONES, VIEW_FAVORITOS, VIEW_RADIO}
+VIEW_DESCARGAS = "descargas"
+VIEW_MODES = {VIEW_CANCIONES, VIEW_FAVORITOS, VIEW_RADIO, VIEW_DESCARGAS}
 DEFAULT_VIEW_MODE = VIEW_CANCIONES
+
+#: Ajuste automático de la cabecera cuando la ventana es estrecha
+#: (Ajustes → Apariencia): reducir, desaparecer o desactivado.
+HEADER_ADAPT_SHRINK = "shrink"
+HEADER_ADAPT_HIDE = "hide"
+HEADER_ADAPT_OFF = "off"
+HEADER_ADAPT_MODES = {HEADER_ADAPT_SHRINK, HEADER_ADAPT_HIDE, HEADER_ADAPT_OFF}
+DEFAULT_HEADER_ADAPT = HEADER_ADAPT_SHRINK
 
 #: Atajos personalizables (Ajustes → Atajos): id → secuencia por defecto.
 SHORTCUT_DEFAULTS: dict[str, str] = {
@@ -65,6 +78,8 @@ SHORTCUT_DEFAULTS: dict[str, str] = {
     "view_canciones": "Ctrl+1",
     "view_favoritos": "Ctrl+2",
     "view_radio": "Ctrl+3",
+    "view_downloads": "Ctrl+4",
+    "fullscreen": "Alt+F11",
     "open_files": "Ctrl+O",
     "open_folder": "Ctrl+Shift+O",
     "load_playlist": "Ctrl+Shift+L",
@@ -108,6 +123,41 @@ def _as_bool(value: Any, default: bool) -> bool:
     return default
 
 
+#: Marcador de bytes (p. ej. la geometría de la ventana) dentro del JSON.
+_BYTES_MARKER = "__bytes__"
+
+
+def _jsonable(value: Any) -> Any:
+    """Convierte un valor de QSettings en algo serializable a JSON."""
+    if isinstance(value, bool | int | float | str) or value is None:
+        return value
+    if isinstance(value, (bytes, bytearray, QByteArray)):
+        import base64
+
+        return {_BYTES_MARKER: base64.b64encode(bytes(value)).decode("ascii")}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(item) for item in value]
+    return str(value)
+
+
+def _from_jsonable(value: Any) -> Any:
+    """Invierte :func:`_jsonable`; devuelve ``None`` si no se puede restaurar."""
+    if isinstance(value, bool | int | float | str) or value is None:
+        return value
+    if isinstance(value, dict) and _BYTES_MARKER in value:
+        import base64
+
+        try:
+            return QByteArray(base64.b64decode(str(value[_BYTES_MARKER])))
+        except (ValueError, TypeError):
+            return None
+    if isinstance(value, list):
+        return [_from_jsonable(item) for item in value]
+    if isinstance(value, dict):
+        return {str(key): _from_jsonable(item) for key, item in value.items()}
+    return str(value)
+
+
 class Settings:
 
     def __init__(self, path: str | Path | None = None) -> None:
@@ -135,6 +185,34 @@ class Settings:
         # del usuario viven fuera de QSettings y no se tocan.
         self._settings.clear()
         self._settings.sync()
+
+    # ------------------------------------------------------- exportación .dx1
+    def export_values(self) -> dict[str, Any]:
+        """Todas las claves guardadas convertidas a datos JSON (para .dx1)."""
+        data: dict[str, Any] = {}
+        for key in self._settings.allKeys():
+            data[str(key)] = _jsonable(self._settings.value(key))
+        return data
+
+    def import_values(self, data: dict[str, Any], skip: tuple[str, ...] = ()) -> int:
+        """Aplica un dict exportado previamente y devuelve cuántas claves cambió.
+
+        `window/geometry` no se importa salvo que se pida: el tamaño de la
+        ventana de otro equipo no encaja en esta pantalla.
+        """
+        blocked = set(skip) | {KEY_WINDOW_GEOMETRY}
+        count = 0
+        for key, value in data.items():
+            name = str(key)
+            if name in blocked:
+                continue
+            restored = _from_jsonable(value)
+            if restored is None:
+                continue
+            self._settings.setValue(name, restored)
+            count += 1
+        self._settings.sync()
+        return count
 
     # ------------------------------------------------------------- playback
     @property
@@ -190,6 +268,16 @@ class Settings:
     @notifications_enabled.setter
     def notifications_enabled(self, value: bool) -> None:
         self.set_value(KEY_NOTIFICATIONS_ENABLED, bool(value))
+
+    # ------------------------------------------------------------ sistema
+    @property
+    def disk_saver(self) -> bool:
+        """Reductor de espacio en disco (Ajustes → Avanzado). Activo por defecto."""
+        return _as_bool(self._raw(KEY_DISK_SAVER, True), True)
+
+    @disk_saver.setter
+    def disk_saver(self, value: bool) -> None:
+        self.set_value(KEY_DISK_SAVER, bool(value))
 
     # ------------------------------------------------------------- playlist
     @property
@@ -387,6 +475,15 @@ class Settings:
             if text and text not in clean:
                 clean.append(text)
         self.set_value(KEY_LIBRARY_FOLDERS, clean)
+
+    @property
+    def auto_scan_on_start(self) -> bool:
+        """Escanea las carpetas guardadas cada vez que se abre PyAmp."""
+        return _as_bool(self._raw(KEY_AUTO_SCAN, True), True)
+
+    @auto_scan_on_start.setter
+    def auto_scan_on_start(self, value: bool) -> None:
+        self.set_value(KEY_AUTO_SCAN, bool(value))
 
     # --------------------------------------------------------------- atajos
     @property

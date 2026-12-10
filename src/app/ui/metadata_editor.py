@@ -12,6 +12,10 @@ from PySide6.QtWidgets import (
 from app.i18n import tr
 from app.library.models import Track
 
+#: Tamaño fijo del editor de metadata: no se puede cambiar (pedido por el usuario).
+DIALOG_WIDTH = 335
+DIALOG_HEIGHT = 340
+
 
 class MetadataEditorDialog(QDialog):
 
@@ -19,6 +23,8 @@ class MetadataEditorDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle(tr("Editar metadata"))
         self.setModal(True)
+        # Ventana de tamaño cerrado: ni redimensionable ni maximizable.
+        self.setFixedSize(DIALOG_WIDTH, DIALOG_HEIGHT)
 
         form = QFormLayout(self)
         self._title = QLineEdit(track.title or "")

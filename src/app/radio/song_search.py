@@ -3,8 +3,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-import shutil
-import subprocess
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -14,7 +12,7 @@ from PySide6.QtCore import QThread, Signal
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = "PyAmp/0.2.5 (+https://github.com/Danix13-glich/PyAmp)"
+USER_AGENT = "PyAmp/0.2.6 (+https://github.com/Danix13-glich/PyAmp)"
 NETWORK_TIMEOUT_S = 12
 ITUNES_URL = "https://itunes.apple.com/search"
 DEEZER_URL = "https://api.deezer.com/search"
@@ -91,32 +89,17 @@ def find_youtube_url(query: str) -> str:
     text = str(query).strip()
     if not text:
         return ""
-    executable = shutil.which("yt-dlp")
-    if executable:
-        command = [
-            executable,
-            "--flat-playlist",
-            "--quiet",
-            "--no-warnings",
-            "--print",
-            "%(webpage_url)s",
-            f"ytsearch1:{text}",
-        ]
-        try:
-            completed = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                timeout=20,
-                check=False,
-            )
-            if completed.returncode == 0:
-                for line in reversed(completed.stdout.splitlines()):
-                    url = line.strip()
-                    if url.startswith(("https://www.youtube.com/", "https://youtu.be/")):
-                        return url
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            logger.info("Búsqueda en YouTube con yt-dlp falló para %r: %s", text, exc)
+    # yt-dlp va incluido en la app: se usa como módulo (no hace falta el
+    # ejecutable externo, que en el AppImage no existe).
+    try:
+        from app.downloads import service as downloads
+
+        for item in downloads.search(text, limit=1):
+            url = str(item.get("url") or "").strip()
+            if url.startswith(("https://www.youtube.com/", "https://youtu.be/")):
+                return url
+    except Exception as exc:  # noqa: BLE001 - se prueba la búsqueda directa
+        logger.info("Búsqueda en YouTube con yt-dlp falló para %r: %s", text, exc)
     params = urllib.parse.urlencode({"search_query": text})
     search_url = f"https://www.youtube.com/results?{params}"
     try:
@@ -253,52 +236,18 @@ class SongDownloadWorker(QThread):
         self._folder = Path(folder)
 
     def run(self) -> None:
-        executable = shutil.which("yt-dlp")
-        if not executable:
-            self.failed.emit("yt-dlp")
-            return
         query = f"{self._result.artist} {self._result.title}".strip()
+        target_url = str(self._result.link or "").strip()
+        # Si la búsqueda no dio un vídeo concreto, yt-dlp busca directamente.
+        if not target_url or "/results?" in target_url:
+            target_url = f"ytsearch1:{query}"
         try:
-            self._folder.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            self.failed.emit(str(exc))
-            return
-        command = [
-            executable,
-            "--no-playlist",
-            "--quiet",
-            "--no-warnings",
-            "--print",
-            "after_move:filepath",
-            "--extract-audio",
-            "--audio-format",
-            "mp3",
-            "--audio-quality",
-            "0",
-            "--output",
-            str(self._folder / "%(title)s.%(ext)s"),
-            f"ytsearch1:{query}",
-        ]
-        try:
-            completed = subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                timeout=600,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+            from app.downloads import service
+
+            path = service.download(target_url, self._folder, "m4a")
+        except Exception as exc:  # noqa: BLE001 - red, yt-dlp, disco...
             logger.warning("Descarga de %r falló: %s", query, exc)
             self.failed.emit(str(exc))
             return
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout or "").strip().splitlines()
-            self.failed.emit(detail[-1] if detail else "yt-dlp")
-            return
-        lines = [line.strip() for line in completed.stdout.splitlines() if line.strip()]
-        target = Path(lines[-1]) if lines else None
-        if target is None or not target.is_file():
-            self.failed.emit("no-file")
-            return
-        logger.info("Canción descargada: %s", target)
-        self.finished_ok.emit(str(target))
+        logger.info("Canción descargada: %s", path)
+        self.finished_ok.emit(path)

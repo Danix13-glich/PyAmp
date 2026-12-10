@@ -38,6 +38,11 @@ SPECTRUM_WIDTH_PX = 120
 #: Tono azul de las barras (HSV: azul-cian según el nivel).
 BAR_HUE = 210
 
+#: Ancho máximo de cada barra. Sin este tope, en una ventana grande las 11
+#: barras se estiraban hasta ~100 px y parecían bloques; el sobrante se
+#: reparte como espacio entre barras para seguir cubriendo todo el ancho.
+MAX_BAR_WIDTH = 40
+
 #: Fondo y línea central por defecto (look histórico); el tema activo los
 #: sustituye con ``set_spectrum_colors``.
 DEFAULT_BG = "#181818"
@@ -175,15 +180,21 @@ class SpectrumWidget(QWidget):
         # línea central. Con una zona crece desde la base inferior.
         mid = height // 2 if dual else height - 2
         max_half = max(1, (height - 4) // 2) if dual else max(1, height - 4)
-        # Reparto que ocupa todo el ancho: sin franja vacía en el extremo derecho.
-        bar_width = max(1, (width - gap * (BAR_COUNT - 1)) // BAR_COUNT)
-        used = bar_width * BAR_COUNT + gap * (BAR_COUNT - 1)
+        # Reparto del ancho: proporcional, pero con las barras acotadas a
+        # MAX_BAR_WIDTH para que en pantallas grandes no sean bloques. El
+        # sobrante se convierte en separación y el grupo sigue cubriendo
+        # todo el ancho del widget.
+        natural = max(1, (width - gap * (BAR_COUNT - 1)) // BAR_COUNT)
+        bar_width = max(1, min(natural, MAX_BAR_WIDTH))
+        extra = max(0, width - bar_width * BAR_COUNT - gap * (BAR_COUNT - 1))
+        spacing = gap + (extra // (BAR_COUNT - 1) if BAR_COUNT > 1 else 0)
+        used = bar_width * BAR_COUNT + spacing * (BAR_COUNT - 1)
         offset = max(0, (width - used) // 2)
         for index, level in enumerate(np.asarray(self._bars)):
             half = int(float(level) * max_half)
             if half <= 0:
                 continue
-            x = offset + index * (bar_width + gap)
+            x = offset + index * (bar_width + spacing)
             # Tono del tema, más brillante cuanto más fuerte es el nivel.
             color = QColor.fromHsv(self._hue, 190, 150 + int(105 * float(level)))
             if dual:

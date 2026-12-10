@@ -120,11 +120,11 @@ class _PlayerInterface(ServiceInterface):
 
     @method()
     def Next(self):  # noqa: N802 - nombre D-Bus
-        self._adapter.player.next()
+        self._adapter.request_next()
 
     @method()
     def Previous(self):  # noqa: N802 - nombre D-Bus
-        self._adapter.player.prev()
+        self._adapter.request_previous()
 
     @method()
     def Seek(self, offset: "x"):  # noqa: F821 - tipo D-Bus
@@ -229,6 +229,8 @@ class MprisAdapter:
         on_quit: Callable[[], None] | None = None,
         on_shuffle_changed: Callable[[bool], None] | None = None,
         on_repeat_changed: Callable[[bool], None] | None = None,
+        on_next: Callable[[], None] | None = None,
+        on_previous: Callable[[], None] | None = None,
     ) -> None:
         self.player = player
         self._settings = settings
@@ -236,6 +238,11 @@ class MprisAdapter:
         self._on_quit = on_quit
         self._on_shuffle_changed = on_shuffle_changed
         self._on_repeat_changed = on_repeat_changed
+        #: La radio cambia de emisora; las canciones, de pista. La ventana
+        #: principal decide, así que en el panel del OS no se salta a la
+        #: lista de canciones mientras suena una emisora.
+        self._on_next = on_next
+        self._on_previous = on_previous
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._root: _RootInterface | None = None
@@ -282,8 +289,9 @@ class MprisAdapter:
     def update_playback_status(self):
         self._emit_properties_changed(["PlaybackStatus"])
 
-    def update_metadata(self, art_path: str = ""):
-        if art_path:
+    def update_metadata(self, art_path: str | None = None):
+        """Actualiza los metadatos; ``""`` borra la foto y ``None`` la deja."""
+        if art_path is not None:
             self._art_path = art_path
         self._emit_properties_changed(["Metadata"])
 
@@ -396,3 +404,15 @@ class MprisAdapter:
     def request_quit(self):
         if self._on_quit is not None:
             self._on_quit()
+
+    def request_next(self):
+        if self._on_next is not None:
+            self._on_next()
+            return
+        self.player.next()
+
+    def request_previous(self):
+        if self._on_previous is not None:
+            self._on_previous()
+            return
+        self.player.prev()

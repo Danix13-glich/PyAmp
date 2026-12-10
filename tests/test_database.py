@@ -145,6 +145,8 @@ def test_reset_clears_songs_favorites_playlists_and_history(db: LibraryDatabase)
     track_id = db.upsert_track(Track(path="/m/a.mp3", title="A", artist="Artista"))
     db.toggle_favorite("/m/a.mp3")
     db.record_play_by_path("/m/a.mp3")
+    db.record_search(title="Tema", artist="Autor", duration_ms=1000, link="https://x")
+    db.record_download(path="/m/a.mp3", title="A", source="downloads")
     playlists = PlaylistRepository(db)
     playlist_id = playlists.create("Mi lista")
     assert playlists.set_tracks(playlist_id, [track_id]) is True
@@ -153,11 +155,20 @@ def test_reset_clears_songs_favorites_playlists_and_history(db: LibraryDatabase)
 
     counts = {
         table: db.connection.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-        for table in ("tracks", "playlists", "playlist_tracks", "play_history")
+        for table in (
+            "tracks",
+            "playlists",
+            "playlist_tracks",
+            "play_history",
+            "search_history",
+            "downloads",
+        )
     }
     assert all(count == 0 for count in counts.values())
     assert db.favorite_tracks() == []
     assert playlists.list_all() == []
+    assert db.search_history() == []
+    assert db.download_history() == []
     assert db.stats()["tracks"] == 0
 
 
@@ -280,7 +291,7 @@ def test_migration_v1_to_v2_adds_favorite_column(tmp_path: Path) -> None:
     database = LibraryDatabase(path)
     try:
         row = database.connection.execute("PRAGMA user_version").fetchone()
-        assert row is not None and row[0] == SCHEMA_VERSION == 5
+        assert row is not None and row[0] == SCHEMA_VERSION == 6
         columns = {r["name"] for r in database.connection.execute("PRAGMA table_info(tracks)")}
         assert "is_favorite" in columns
         assert "is_hidden" in columns
@@ -537,3 +548,46 @@ def test_monthly_top_orders_by_count(db: LibraryDatabase) -> None:
 
 def test_monthly_top_empty_for_unknown_month(db: LibraryDatabase) -> None:
     assert monthly_top(db.connection, "1999-01") == []
+
+
+# ------------------------------------------------- descargas y borrado (v6)
+def test_downloads_history_roundtrip(db: LibraryDatabase) -> None:
+    download_id = db.record_download(
+        path="/m/baja.mp3", title="Baja", artist="Alfa", source="search"
+    )
+    assert download_id > 0
+
+    rows = db.download_history()
+    assert len(rows) == 1
+    assert rows[0]["title"] == "Baja"
+    assert rows[0]["artist"] == "Alfa"
+    assert rows[0]["source"] == "search"
+    assert rows[0]["downloaded_at"]
+
+    assert db.delete_download(download_id) is True
+    assert db.delete_download(download_id) is False
+    assert db.download_history() == []
+    assert db.clear_downloads() == 0
+
+
+def test_selective_clears_from_settings_dialog(db: LibraryDatabase) -> None:
+    db.upsert_track(Track(path="/m/una.mp3", title="Una", duration_ms=1000))
+    db.upsert_track(Track(path="/m/dos.mp3", title="Dos", duration_ms=1000))
+    db.toggle_favorite("/m/una.mp3")
+    db.record_play_by_path("/m/una.mp3")
+    db.record_search(title="Tema", artist="Autor", duration_ms=1000, link="https://x")
+    db.record_download(path="/m/una.mp3", title="Una", source="downloads")
+    assert PlaylistRepository(db).create("Fiesta") > 0
+
+    assert db.clear_favorites() == 1
+    assert db.is_favorite("/m/una.mp3") is False
+    assert db.clear_play_history() == 1
+    assert db.clear_search_history() == 1
+    assert db.clear_downloads() == 1
+    assert db.clear_playlists() == 1
+    assert db.clear_tracks() == 2
+
+    assert db.search_history() == []
+    assert db.download_history() == []
+    count = db.connection.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
+    assert count == 0

@@ -25,6 +25,7 @@
 - Biblioteca en SQLite: escanear carpetas, buscar y vista de canciones.
 - Favoritos con su propia vista.
 - Radio online: emisoras encontradas según tu ubicación y las que añadas manualmente (nombre y URL).
+- Descargas: busca en YouTube o pega un enlace, escucha antes de descargar y guarda en M4A o MP3 (con yt-dlp, software libre).
 - Espectro FFT real en la cabecera (numpy + QPainter).
 - Letras `.lrc` sincronizadas y editor de letras.
 - Notificación nativa de escritorio en cada cambio de pista.
@@ -101,7 +102,7 @@ python main.py
 
 - **Archivo → Abrir archivo(s) / Abrir carpeta** para reproducir.
 - **Archivo → Escanear carpeta en biblioteca** para añadir música al catálogo.
-- **Ver → Canciones / Favoritos / Radio online** (`Ctrl+1`, `Ctrl+2`, `Ctrl+3`).
+- **Ver → Canciones / Favoritos / Radio online / Descargas** (`Ctrl+1`, `Ctrl+2`, `Ctrl+3`, `Ctrl+4`).
 - **Ajustes** (`Ctrl+,`) para idioma, notificaciones, tema y atajos.
 
 ## Notificaciones

@@ -3,9 +3,11 @@
 import sys
 from pathlib import Path
 
+from PyInstaller.utils.hooks import collect_data_files
+
 ROOT = Path(SPECPATH)
 
-datas = []
+datas = collect_data_files("certifi")
 assets = ROOT / "assets"
 if assets.is_dir():
     datas.append((str(assets), "assets"))
@@ -15,6 +17,8 @@ if themes.is_dir():
 
 hiddenimports = [
     "vlc",
+    "certifi",
+    "yt_dlp",
     "app.notifications.linux_notifier",
     "app.notifications.reset_helper",
     "app.notifications.windows_notifier",
@@ -67,8 +71,8 @@ if sys.platform == "darwin":
         info_plist={
             "CFBundleName": "PyAmp",
             "CFBundleDisplayName": "PyAmp",
-            "CFBundleShortVersionString": "0.2.5",
-            "CFBundleVersion": "0.2.5",
+            "CFBundleShortVersionString": "0.2.6",
+            "CFBundleVersion": "0.2.6",
             "NSHighResolutionCapable": True,
         },
     )

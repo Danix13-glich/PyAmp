@@ -12,7 +12,7 @@ from .models import Album, Artist, Track
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS artists (
@@ -159,6 +159,23 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("PRAGMA user_version = 5")
         conn.commit()
         logger.info("Biblioteca migrada a esquema v5 (búsquedas de radio)")
+        version = 5
+
+    if version < 6:
+        # Canciones descargadas desde PyAmp (Historial → Descargas).
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS downloads (
+                id INTEGER PRIMARY KEY,
+                path TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                artist TEXT NOT NULL DEFAULT '',
+                source TEXT NOT NULL DEFAULT '',
+                downloaded_at TEXT NOT NULL
+            )
+            """)
+        conn.execute("PRAGMA user_version = 6")
+        conn.commit()
+        logger.info("Biblioteca migrada a esquema v6 (descargas)")
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
@@ -409,6 +426,112 @@ def delete_search(conn: sqlite3.Connection, search_id: int) -> bool:
     return cursor.rowcount > 0
 
 
+def clear_search_history(conn: sqlite3.Connection) -> int:
+    cursor = conn.execute("DELETE FROM search_history")
+    conn.commit()
+    count = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+    logger.info("Búsquedas eliminadas: %d", count)
+    return count
+
+
+# --------------------------------------------------------------- descargas
+def record_download(
+    conn: sqlite3.Connection,
+    *,
+    path: str,
+    title: str,
+    artist: str = "",
+    source: str = "",
+) -> int:
+    cursor = conn.execute(
+        """INSERT INTO downloads (path, title, artist, source, downloaded_at)
+           VALUES (?, ?, ?, ?, ?)""",
+        (
+            str(path),
+            str(title).strip(),
+            str(artist).strip(),
+            str(source).strip(),
+            now_iso(),
+        ),
+    )
+    conn.commit()
+    logger.info("Descarga registrada: %s", title or path)
+    return int(cursor.lastrowid or 0)
+
+
+def download_history(conn: sqlite3.Connection, limit: int = 200) -> list[dict[str, object]]:
+    rows = conn.execute(
+        """SELECT id, path, title, artist, source, downloaded_at
+           FROM downloads
+           ORDER BY id DESC
+           LIMIT ?""",
+        (max(1, int(limit)),),
+    ).fetchall()
+    return [
+        {
+            "id": int(row["id"]),
+            "path": str(row["path"]),
+            "title": str(row["title"]),
+            "artist": str(row["artist"]),
+            "source": str(row["source"]),
+            "downloaded_at": str(row["downloaded_at"]),
+        }
+        for row in rows
+    ]
+
+
+def delete_download(conn: sqlite3.Connection, download_id: int) -> bool:
+    cursor = conn.execute("DELETE FROM downloads WHERE id = ?", (int(download_id),))
+    conn.commit()
+    return cursor.rowcount > 0
+
+
+def clear_downloads(conn: sqlite3.Connection) -> int:
+    cursor = conn.execute("DELETE FROM downloads")
+    conn.commit()
+    count = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+    logger.info("Historial de descargas eliminado: %d", count)
+    return count
+
+
+# ---------------------------------------------------------- borrad selectivo
+def clear_tracks(conn: sqlite3.Connection) -> int:
+    """Borra la biblioteca de canciones (y sus datos derivados)."""
+    with conn:
+        count = conn.execute("SELECT COUNT(*) FROM tracks").fetchone()[0]
+        conn.execute("DELETE FROM playlist_tracks")
+        conn.execute("DELETE FROM tracks")
+        conn.execute("DELETE FROM albums")
+        conn.execute("DELETE FROM artists")
+    logger.info("Canciones eliminadas: %d", int(count or 0))
+    return int(count or 0)
+
+
+def clear_favorites(conn: sqlite3.Connection) -> int:
+    cursor = conn.execute("UPDATE tracks SET is_favorite = 0 WHERE is_favorite = 1")
+    conn.commit()
+    count = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+    logger.info("Favoritos eliminados: %d", count)
+    return count
+
+
+def clear_play_history(conn: sqlite3.Connection) -> int:
+    cursor = conn.execute("DELETE FROM play_history")
+    conn.commit()
+    count = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+    logger.info("Historial de escuchadas eliminado: %d", count)
+    return count
+
+
+def clear_playlists(conn: sqlite3.Connection) -> int:
+    with conn:
+        count = conn.execute("SELECT COUNT(*) FROM playlists").fetchone()[0]
+        conn.execute("DELETE FROM playlist_tracks")
+        conn.execute("DELETE FROM playlists")
+    logger.info("Listas eliminadas: %d", int(count or 0))
+    return int(count or 0)
+
+
 def toggle_favorite(conn: sqlite3.Connection, path: str) -> bool:
     row = conn.execute("SELECT is_favorite FROM tracks WHERE path = ?", (path,)).fetchone()
     if row is None:
@@ -492,6 +615,7 @@ def reset_library(conn: sqlite3.Connection) -> None:
         conn.execute("DELETE FROM playlists")
         conn.execute("DELETE FROM play_history")
         conn.execute("DELETE FROM search_history")
+        conn.execute("DELETE FROM downloads")
         conn.execute("DELETE FROM tracks")
         conn.execute("DELETE FROM albums")
         conn.execute("DELETE FROM artists")
@@ -599,6 +723,35 @@ class LibraryDatabase:
 
     def delete_search(self, search_id: int) -> bool:
         return delete_search(self._conn, search_id)
+
+    def clear_search_history(self) -> int:
+        return clear_search_history(self._conn)
+
+    # ------------------------------------------------------------- descargas
+    def record_download(self, *, path: str, title: str, artist: str = "", source: str = "") -> int:
+        return record_download(self._conn, path=path, title=title, artist=artist, source=source)
+
+    def download_history(self, limit: int = 200) -> list[dict[str, object]]:
+        return download_history(self._conn, limit)
+
+    def delete_download(self, download_id: int) -> bool:
+        return delete_download(self._conn, download_id)
+
+    def clear_downloads(self) -> int:
+        return clear_downloads(self._conn)
+
+    # -------------------------------------------------------- borrado selectivo
+    def clear_tracks(self) -> int:
+        return clear_tracks(self._conn)
+
+    def clear_favorites(self) -> int:
+        return clear_favorites(self._conn)
+
+    def clear_play_history(self) -> int:
+        return clear_play_history(self._conn)
+
+    def clear_playlists(self) -> int:
+        return clear_playlists(self._conn)
 
     def toggle_favorite(self, path: str) -> bool:
         return toggle_favorite(self._conn, path)

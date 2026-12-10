@@ -111,6 +111,8 @@ class RadioStation:
     url: str
     genre: str = ""
     country: str = ""
+    #: URL de la foto/icono de la emisora (carátula "reproduciendo ahora").
+    favicon: str = ""
     builtin: bool = False
 
     def matches(self, term: str) -> bool:

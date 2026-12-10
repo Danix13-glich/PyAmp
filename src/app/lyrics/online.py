@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 #: API pública de LRCLIB (sin clave ni registro). Devuelve letras sincronizadas
 #: y planas junto a la duración real de cada resultado.
 LRCLIB_SEARCH_URL = "https://lrclib.net/api/search"
-USER_AGENT = "PyAmp/0.2.5 (+https://github.com/Danix13-glich/PyAmp)"
+USER_AGENT = "PyAmp/0.2.6 (+https://github.com/Danix13-glich/PyAmp)"
 REQUEST_TIMEOUT_S = 8
 REQUEST_RETRIES = 4
 RETRY_DELAY_S = 1.0

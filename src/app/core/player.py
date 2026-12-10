@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import random
+import threading
 import time
 from pathlib import Path
 
@@ -38,6 +39,11 @@ STREAM_STALL_TICKS = 40
 STREAM_POSITION_STALL_S = 12.0
 #: Espera mínima entre reconexiones para no saturar la emisora.
 STREAM_RECONNECT_COOLDOWN_S = 5.0
+#: El vigía de radio corre en su propio hilo: sigue trabajando aunque la
+#: ventana esté minimizada o la interfaz no procese eventos.
+STREAM_WATCHDOG_INTERVAL_S = 2.0
+#: Segundos sin latido del hilo de UI antes de forzar un reavivie del sondeo.
+STREAM_WATCHDOG_UI_STALL_S = 8.0
 
 #: Margen para que VLC tenga la pista cargada antes de aplicar la posición
 #: guardada al reabrir la app. Un seek demasiado pronto cae en otra posición.
@@ -90,6 +96,9 @@ class Player(QObject):
     # Señales internas: marshaling desde el hilo de VLC al hilo de UI.
     _backend_finished = Signal()
     _backend_error = Signal(str)
+    # Señales internas del vigía de radio (hilo propio → hilo de UI).
+    _watchdog_reconnect = Signal()
+    _watchdog_repair = Signal()
 
     def __init__(
         self,
@@ -119,6 +128,17 @@ class Player(QObject):
         self._stream_reconnect_attempts = 0
         self._stream_last_position = 0
         self._stream_position_updated = 0.0
+        #: Vigía en hilo propio: el directo se supervisa aunque la ventana
+        #: esté en segundo plano y la interfaz no procese eventos.
+        self._watchdog_ui_beat = time.monotonic()
+        self._watchdog_stop = threading.Event()
+        self._watchdog_thread: threading.Thread | None = None
+        self._watchdog_reconnect_pending = False
+        self._watchdog_repair_pending = False
+        #: Modo edición de letra: al terminar la pista no se avanza a la
+        #: siguiente; queda en pausa esperando al usuario.
+        self.hold_at_end = False
+        self._held_at_end = False
 
         # NB: `_audio_error_msg` NO se llama `_backend_error` para no pisar
         # la señal Qt `_backend_error`.
@@ -158,6 +178,11 @@ class Player(QObject):
         # el hilo de UI, avanzamos con una espera mínima (nunca VLC en vivo).
         self._backend_finished.connect(self._schedule_auto_advance)
         self._backend_error.connect(self._handle_backend_error)
+        # El vigía corre en su propio hilo: sus peticiones vuelven encoladas
+        # al hilo de UI (la radio en segundo plano no depende del bucle de
+        # eventos de la ventana).
+        self._watchdog_reconnect.connect(self._reconnect_stream)
+        self._watchdog_repair.connect(self._repair_stream_polling)
 
         # Reenvío al bus global (señal obligatoria del proyecto).
         self.track_changed.connect(app_signals.track_changed)
@@ -272,6 +297,8 @@ class Player(QObject):
         self._duration = 0
         self._set_state(STATE_PLAYING)
         self._timer.start()
+        self._watchdog_ui_beat = time.monotonic()
+        self._start_watchdog()
         self.duration_changed.emit(0)
         self.track_changed.emit(track)
         self.playback_state_changed.emit(STATE_PLAYING)
@@ -291,6 +318,14 @@ class Player(QObject):
             self._emit_unavailable()
             return
         if self._state == STATE_PAUSED:
+            if self._held_at_end:
+                # Terminó retenida (editor de letra): se arranca otra vez
+                # desde el principio en lugar de "resumir" un final de pista.
+                self._held_at_end = False
+                index = self._playlist.current_index
+                if index >= 0:
+                    self.play_index(index)  # emite error si falla
+                    return
             self._backend.resume()
             self._stream_stall_ticks = 0
             self._stream_last_position = 0
@@ -330,6 +365,7 @@ class Player(QObject):
         self._stream_position_updated = 0.0
         self._timer.stop()
         self._duration = 0
+        self._held_at_end = False
         self.clear_resume_position()
         self.clear_seek_verification()
         self._set_state(STATE_STOPPED)
@@ -350,6 +386,11 @@ class Player(QObject):
         return self._start_track(track)
 
     def next(self) -> bool:
+        # Con una emisora sonando, "siguiente" no debe arrancar la lista de
+        # canciones: el cambio de emisora lo gestiona la ventana principal.
+        if self.is_stream:
+            logger.debug("next: ignorado mientras suena la radio")
+            return False
         index = self._advance_index()
         if index is None:
             logger.debug("next: ya estás en la última pista")
@@ -357,6 +398,11 @@ class Player(QObject):
         return self.play_index(index)
 
     def prev(self) -> None:
+        # Igual que next: F9/F11 o los botones Bluetooth no deben saltar de
+        # la radio a las canciones locales.
+        if self.is_stream:
+            logger.debug("prev: ignorado mientras suena la radio")
+            return
         if self._state == STATE_PLAYING and self.position_ms() > PREV_RESTART_THRESHOLD_MS:
             self.seek(0)
             return
@@ -451,6 +497,7 @@ class Player(QObject):
 
     def shutdown(self) -> None:
         self._timer.stop()
+        self._stop_watchdog()
         self.clear_resume_position()
         self.clear_seek_verification()
         if self._backend is not None:
@@ -467,6 +514,7 @@ class Player(QObject):
             return False
 
         self._stream_track = None
+        self._held_at_end = False
         self.clear_seek_verification()
         self._merge_metadata(track)
         resume_ms = self._take_resume_position(track.path)
@@ -621,6 +669,9 @@ class Player(QObject):
         if backend is None or self._state != STATE_PLAYING:
             self._timer.stop()
             return
+        # Latido para el vigía de hilo: si deja de llegar, algo va mal en el
+        # bucle de eventos (ventana en segundo plano, diálogo modal...).
+        self._watchdog_ui_beat = time.monotonic()
         self._audio_route_ticks += 1
         if self._audio_route_ticks >= 20:  # ~5 s: detectar Bluetooth nuevo
             self._audio_route_ticks = 0
@@ -664,13 +715,113 @@ class Player(QObject):
             )
             self._reconnect_stream()
 
+    # ------------------------------------------------- vigía (segundo plano)
+    def _start_watchdog(self) -> None:
+        """Arranca el vigía de radio en su propio hilo (si no lo estaba)."""
+        thread = self._watchdog_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._watchdog_stop.clear()
+        thread = threading.Thread(
+            target=self._watchdog_loop,
+            name="pyamp-stream-watchdog",
+            daemon=True,
+        )
+        self._watchdog_thread = thread
+        thread.start()
+
+    def _stop_watchdog(self) -> None:
+        self._watchdog_stop.set()
+        thread = self._watchdog_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.0)
+        self._watchdog_thread = None
+
+    def _watchdog_loop(self) -> None:
+        while not self._watchdog_stop.wait(STREAM_WATCHDOG_INTERVAL_S):
+            try:
+                self._watchdog_step()
+            except Exception:  # noqa: BLE001 - el vigía nunca debe morir
+                logger.debug("Vigía de radio: fallo al comprobar", exc_info=True)
+
+    def _watchdog_step(self) -> None:
+        """Comprobación del directo desde el hilo propio (solo lectura)."""
+        if self._stream_track is None or self._backend is None:
+            return
+        if self._state != STATE_PLAYING:
+            return
+        now = time.monotonic()
+        ui_age = now - self._watchdog_ui_beat
+        position_age = now - self._stream_position_updated
+        if (
+            self._stream_last_position > 0
+            and position_age >= STREAM_POSITION_STALL_S
+            and now - self._stream_last_reconnect >= STREAM_RECONNECT_COOLDOWN_S
+            and not self._watchdog_reconnect_pending
+        ):
+            self._watchdog_reconnect_pending = True
+            logger.warning(
+                "Vigía en segundo plano: reloj del directo congelado hace %.0f s",
+                position_age,
+            )
+            self._watchdog_reconnect.emit()
+            return
+        if ui_age >= STREAM_WATCHDOG_UI_STALL_S and not self._watchdog_repair_pending:
+            self._watchdog_repair_pending = True
+            logger.warning(
+                "Vigía en segundo plano: sin latido de la interfaz hace %.0f s",
+                ui_age,
+            )
+            self._watchdog_repair.emit()
+
+    def _repair_stream_polling(self) -> None:
+        """(Hilo de UI) Reactiva el sondeo si la emisora sigue sonando."""
+        self._watchdog_repair_pending = False
+        if self._backend is None or self._stream_track is None:
+            return
+        if self._state != STATE_PLAYING:
+            return
+        self._watchdog_ui_beat = time.monotonic()
+        if not self._timer.isActive():
+            logger.info("Sondeo de posición reactivado para la emisora en curso")
+            self._timer.start()
+
     def _schedule_auto_advance(self) -> None:
         if self.is_stream:
             QTimer.singleShot(AUTO_ADVANCE_DELAY_MS, self._reconnect_stream)
             return
+        if self.hold_at_end:
+            # Editor de letra: al terminar no se escucha la siguiente; la
+            # pista queda en pausa esperando al usuario.
+            QTimer.singleShot(AUTO_ADVANCE_DELAY_MS, self._hold_end)
+            return
         QTimer.singleShot(AUTO_ADVANCE_DELAY_MS, self._auto_advance)
 
+    def _hold_end(self) -> None:
+        """Retiene la pista al terminar (modo edición de letra).
+
+        La canción queda cargada y en pausa desde el principio: si el usuario
+        vuelve a pulsar Reproducir, arranca de cero.
+        """
+        backend = self._backend
+        track = self._playlist.current()
+        if backend is None or track is None or self._state == STATE_STOPPED:
+            return
+        try:
+            backend.load(track.path)
+        except Exception as exc:  # noqa: BLE001 - archivo ilegible o fuera
+            logger.debug("No se pudo retener la pista: %s", exc)
+            return
+        self._timer.stop()
+        self.clear_seek_verification()
+        self.clear_resume_position()
+        self._held_at_end = True
+        self._set_state(STATE_PAUSED)
+        self.position_changed.emit(0)
+        logger.info("Pista retenida al final (modo edición): %s", track.display_name)
+
     def _reconnect_stream(self) -> None:
+        self._watchdog_reconnect_pending = False
         track = self._stream_track
         backend = self._backend
         if track is None or backend is None or self._state != STATE_PLAYING:

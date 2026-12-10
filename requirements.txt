@@ -3,6 +3,8 @@ python-vlc>=3.0
 mutagen>=1.47
 numpy>=1.26
 requests>=2.31
+certifi>=2024.2.2
+yt-dlp>=2024.4.9
 dbus-next>=0.2.3 ; sys_platform == "linux"
 plyer>=2.1 ; sys_platform != "linux"
 windows-toasts>=1.0 ; sys_platform == "win32"
