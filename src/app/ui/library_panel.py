@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 from app.i18n import tr
 from app.library.database import LibraryDatabase
 from app.library.models import Track
-from app.utils.time_format import format_time
+from app.utils.time_format import format_duration
 
 logger = logging.getLogger(__name__)
 
@@ -197,7 +197,7 @@ class LibraryPanel(QWidget):
         item.setData(0, ROLE_SELECTION, track)
         item.setToolTip(0, track.path)
         if track.duration_ms > 0:
-            item.setText(1, format_time(track.duration_ms))
+            item.setText(1, format_duration(track.duration_ms))
         if parent is None:
             self._tree.addTopLevelItem(item)
         else:

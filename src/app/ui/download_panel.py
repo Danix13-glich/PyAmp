@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 from app.downloads.service import is_url
 from app.downloads.workers import PreviewWorker, SearchWorker
 from app.i18n import tr
-from app.utils.time_format import format_time
+from app.utils.time_format import format_duration
 
 #: Columnas de la tabla de resultados.
 COLUMN_TITLE, COLUMN_ARTIST, COLUMN_DURATION = range(3)
@@ -51,6 +51,8 @@ class DownloadPanel(QWidget):
     preview_requested = Signal(str, str, str)
     #: Pide descargar la canción seleccionada (diccionario de resultados).
     download_requested = Signal(object)
+    #: Texto informativo que la ventana muestra en su barra de estado inferior.
+    status_message = Signal(str)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -114,11 +116,13 @@ class DownloadPanel(QWidget):
         self._pending_reply: QNetworkReply | None = None
         self._nam = QNetworkAccessManager(self)
         media_row.addWidget(self._preview_label)
-
-        self._status = QLabel(tr("Escribe algo para buscar."))
-        self._status.setWordWrap(True)
-        media_row.addWidget(self._status, stretch=1)
         root.addLayout(media_row)
+
+        # El estado ya no se dibuja encima de los botones: se envía a la
+        # barra de estado de la ventana principal. Se conserva el QLabel
+        # oculto para no romper la API de `status_label`.
+        self._status = QLabel(tr("Escribe algo para buscar."))
+        self._status.setVisible(False)
 
         actions = QHBoxLayout()
         actions.setSpacing(6)
@@ -146,6 +150,7 @@ class DownloadPanel(QWidget):
 
     def set_status(self, text: str) -> None:
         self._status.setText(text)
+        self.status_message.emit(text)
 
     def is_busy(self) -> bool:
         return self._search_worker is not None or self._preview_worker is not None
@@ -205,7 +210,7 @@ class DownloadPanel(QWidget):
     def _on_search(self) -> None:
         query = self._query_edit.text().strip()
         if not query:
-            self._status.setText(tr("Escribe un enlace o un título para buscar."))
+            self.set_status(tr("Escribe un enlace o un título para buscar."))
             return
         if self._search_worker is not None:
             return
@@ -214,7 +219,7 @@ class DownloadPanel(QWidget):
         self._preview_button.setEnabled(False)
         self._download_button.setEnabled(False)
         kind = tr("enlace") if is_url(query) else tr("búsqueda")
-        self._status.setText(tr("Buscando {kind}…").format(kind=kind))
+        self.set_status(tr("Buscando {kind}…").format(kind=kind))
         worker = SearchWorker(query, self)
         worker.results_ready.connect(self._on_results)
         worker.failed.connect(self._on_search_failed)
@@ -232,26 +237,26 @@ class DownloadPanel(QWidget):
             title = QTableWidgetItem(str(item.get("title") or ""))
             artist = QTableWidgetItem(str(item.get("artist") or tr("(sin artista)")))
             duration_ms = _duration_ms(item.get("duration_ms"))
-            duration = QTableWidgetItem(format_time(duration_ms) if duration_ms > 0 else "—")
+            duration = QTableWidgetItem(format_duration(duration_ms) if duration_ms > 0 else "—")
             duration.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             self._table.setItem(row, COLUMN_TITLE, title)
             self._table.setItem(row, COLUMN_ARTIST, artist)
             self._table.setItem(row, COLUMN_DURATION, duration)
         if self._results:
             self._table.selectRow(0)
-            self._status.setText(
+            self.set_status(
                 tr("{count} resultado(s). Elige uno para escucharlo o descargarlo.").format(
                     count=len(self._results)
                 )
             )
         else:
-            self._status.setText(tr("No se encontraron canciones para esa búsqueda."))
+            self.set_status(tr("No se encontraron canciones para esa búsqueda."))
         self._update_buttons()
 
     def _on_search_failed(self, message: str) -> None:
         self._search_worker = None
         self._search_button.setEnabled(True)
-        self._status.setText(tr("No se pudo buscar: {error}").format(error=message))
+        self.set_status(tr("No se pudo buscar: {error}").format(error=message))
         self._update_buttons()
 
     def _on_preview(self) -> None:
@@ -262,7 +267,7 @@ class DownloadPanel(QWidget):
         if not url:
             return
         self._preview_button.setEnabled(False)
-        self._status.setText(tr("Preparando la escucha…"))
+        self.set_status(tr("Preparando la escucha…"))
         worker = PreviewWorker(
             url,
             str(item.get("title") or ""),
@@ -278,13 +283,13 @@ class DownloadPanel(QWidget):
     def _on_preview_ready(self, url: str, title: str, artist: str) -> None:
         self._preview_worker = None
         self._preview_button.setEnabled(True)
-        self._status.setText(tr("Reproduciendo vista previa: {title}").format(title=title))
+        self.set_status(tr("Reproduciendo vista previa: {title}").format(title=title))
         self.preview_requested.emit(url, title, artist)
 
     def _on_preview_failed(self, message: str) -> None:
         self._preview_worker = None
         self._preview_button.setEnabled(True)
-        self._status.setText(tr("No se pudo reproducir: {error}").format(error=message))
+        self.set_status(tr("No se pudo reproducir: {error}").format(error=message))
 
     def _on_download(self) -> None:
         item = self.selected_result()

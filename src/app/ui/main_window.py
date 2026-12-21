@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 from collections.abc import Callable
 from dataclasses import replace
@@ -35,13 +36,13 @@ from PySide6.QtWidgets import (
     QSlider,
     QStackedWidget,
     QStyle,
+    QTabWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from app.core.dx1 import export_dx1, import_dx1
-from app.core.pending_theme import save_pending_theme
 from app.core.player import STATE_PAUSED, STATE_PLAYING, STATE_STOPPED, Player
 from app.core.playlist import audio_filter_string, collect_audio_files
 from app.core.settings import (
@@ -51,6 +52,7 @@ from app.core.settings import (
     VIEW_DESCARGAS,
     VIEW_FAVORITOS,
     VIEW_RADIO,
+    VIEW_RADIO_FAVORITOS,
     Settings,
     get_settings,
 )
@@ -64,18 +66,26 @@ from app.library.favorites_io import export_favorites, import_favorites
 from app.library.metadata import format_audio_info, read_metadata, write_metadata
 from app.library.models import RadioStation, Track
 from app.library.scanner import ImportTrackThread, ScannerThread
-from app.lyrics.online import OnlineLyricsWorker, lyrics_file_is_synced
+from app.lyrics.online import (
+    LyricsOptionsWorker,
+    OnlineLyricsWorker,
+    lyrics_file_is_synced,
+    save_lyrics,
+    shared_path,
+)
 from app.notifications.notifier import Notifier
 from app.radio import RadioLibrary, RadioSearchWorker
 from app.radio.song_search import SongDownloadWorker, SongResult, SongSearchWorker
 from app.radio.station_art import StationArtWorker, station_art_path
 from app.themes import (
     DEFAULT_THEME_ID,
+    SYSTEM_THEME_ID,
     Theme,
     delete_all_custom_themes,
     get_theme,
     load_themes,
     reload_themes,
+    tabs_stylesheet,
 )
 from app.ui.cover_widget import CoverLabel, save_station_placeholder
 from app.ui.download_panel import DownloadPanel
@@ -83,6 +93,7 @@ from app.ui.history_window import HistoryWindow
 from app.ui.lyrics_editor import LyricsEditorDialog
 from app.ui.lyrics_window import LyricsWindow, find_lrc_path
 from app.ui.metadata_editor import MetadataEditorDialog
+from app.ui.now_playing_window import NowPlayingWindow
 from app.ui.radio_panel import RadioPanel
 from app.ui.settings_dialog import ERASE_OPTIONS, SettingsDialog
 from app.ui.songs_table import (
@@ -97,11 +108,12 @@ from app.ui.songs_table import (
     SongsTable,
 )
 from app.ui.spectrum_widget import SPECTRUM_WIDTH_PX, SpectrumWidget
+from app.ui.welcome_dialog import WelcomeDialog
 from app.updates.dialog import UpdateDialog
 from app.updates.workers import ReleaseCheckWorker
 from app.utils.disk_saver import compress_app_data, compress_project, human_size
 from app.utils.paths import COVERS_DIR, LYRICS_DIR, PLAYLISTS_DIR
-from app.utils.time_format import format_time
+from app.utils.time_format import format_duration, format_time
 from app.version import __version__
 
 logger = logging.getLogger(__name__)
@@ -212,16 +224,13 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self._settings: Settings = get_settings()
         self._factory_reset_pending = False
+        self._uninstall_pending = False
         self._player = Player(settings=self._settings)
 
         # ÚNICO punto del programa que lanza notificaciones de escritorio.
         self._notifier = Notifier(enabled=self._settings.notifications_enabled)
         self._player.track_changed.connect(self._notifier.notify_track)
-        logger.info(
-            "Notifier iniciado (backend=%s, enabled=%s)",
-            self._notifier.backend_name,
-            self._notifier.enabled,
-        )
+        logger.info("Notifier configurado (enabled=%s)", self._notifier.enabled)
 
         self._folder_loader: _FolderLoader | None = None
         self._scanner: ScannerThread | None = None
@@ -230,10 +239,16 @@ class MainWindow(QMainWindow):
         self._restarting = False  # guarda contra dobles reinicios
         self._library = LibraryDatabase()
         self._duration_ms = 0
-        self._last_folder = str(Path.home())
+        stored_folder = self._settings.last_folder
+        if stored_folder and Path(stored_folder).expanduser().is_dir():
+            self._last_folder = stored_folder
+        else:
+            self._last_folder = str(Path.home())
         self._mpris: Any = None  # MprisAdapter (solo Linux; ver _init_mpris)
         self._lyrics_window: LyricsWindow | None = None
+        self._now_playing_window: NowPlayingWindow | None = None
         self._lyrics_search: OnlineLyricsWorker | None = None
+        self._lyrics_options_worker: LyricsOptionsWorker | None = None
         self._lyrics_pending: Track | None = None
         # Actualiza la letra aunque Qt deje de entregar position_changed al
         # cambiar de escritorio o abrir un diálogo modal.
@@ -264,11 +279,17 @@ class MainWindow(QMainWindow):
         self._icon_buttons: dict[QToolButton, QStyle.StandardPixmap] = {}
         self._emoji_buttons: dict[QToolButton, str] = {}
         self._theme: Theme = get_theme(self._settings.theme_id or DEFAULT_THEME_ID)
+        self._active_theme: Theme = self._theme
 
         self._build_ui()
         self._connect_signals()
         self._restore_state()
-        self._init_mpris()
+        # MPRIS importa dbus_next (~0,1 s): se deja para después del primer
+        # pintado para que la ventana aparezca antes.
+        self._mpris_timer = QTimer(self)
+        self._mpris_timer.setSingleShot(True)
+        self._mpris_timer.timeout.connect(self._init_mpris)
+        self._mpris_timer.start(50)
         self._maybe_notify_history()
 
     # ------------------------------------------------------------------ UI
@@ -292,6 +313,7 @@ class MainWindow(QMainWindow):
         top_row = QHBoxLayout()
         top_row.setSpacing(12)
         self._cover_label = CoverLabel()
+        self._cover_label.double_clicked.connect(self._show_now_playing_window)
         top_row.addWidget(self._cover_label, alignment=Qt.AlignmentFlag.AlignTop)
 
         text_col = QVBoxLayout()
@@ -381,6 +403,15 @@ class MainWindow(QMainWindow):
         self._button_radio_song.setVisible(False)
         transport_row.addWidget(self._button_radio_song)
 
+        self._button_radio_favorite = QToolButton()
+        self._button_radio_favorite.setText("★")
+        self._button_radio_favorite.setCheckable(True)
+        self._button_radio_favorite.setToolTip(tr("Añadir o quitar la emisora de favoritos"))
+        self._button_radio_favorite.setAccessibleName(tr("Favorito de radio"))
+        self._button_radio_favorite.setVisible(False)
+        self._button_radio_favorite.clicked.connect(self._on_radio_favorite_clicked)
+        transport_row.addWidget(self._button_radio_favorite)
+
         self._button_shuffle = QToolButton()
         # El emoji se usa como imagen: Qt no pinta el texto emoji en todos
         # los equipos (Breeze/KDE lo dejaba en blanco).
@@ -463,7 +494,9 @@ class MainWindow(QMainWindow):
         self._slider_volume = QSlider(Qt.Orientation.Horizontal)
         self._slider_volume.setRange(0, 100)
         self._slider_volume.setValue(self._settings.volume)
-        self._slider_volume.setFixedWidth(VOLUME_SLIDER_WIDTH)
+        self._slider_volume.setMinimumWidth(52)
+        self._slider_volume.setMaximumWidth(VOLUME_SLIDER_WIDTH)
+        self._slider_volume.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self._slider_volume.setToolTip(tr("Volumen"))
         self._slider_volume.setAccessibleName(tr("Volumen"))
         self._slider_volume.valueChanged.connect(self._on_volume_slider_changed)
@@ -516,7 +549,9 @@ class MainWindow(QMainWindow):
         self._cover_label.setVisible(self._settings.show_cover)
         self._songs_table.refresh()
         self._favorites_table.refresh()
-        self._set_view(self._settings.view_mode, save=False)
+        # La app siempre abre en Canciones, independientemente de la última
+        # vista usada en la sesión anterior.
+        self._set_view(VIEW_CANCIONES, save=False)
 
     def _build_menus(self) -> None:
         file_menu = self.menuBar().addMenu(tr("&Archivo"))
@@ -531,6 +566,10 @@ class MainWindow(QMainWindow):
         self._action_open_folder = action_open_folder
         self._register_shortcut("open_folder", action_open_folder)
         file_menu.addAction(action_open_folder)
+
+        action_find_songs = QAction(tr("Buscar canciones..."), self)
+        action_find_songs.triggered.connect(self._on_find_songs)
+        file_menu.addAction(action_find_songs)
 
         action_scan = QAction(tr("Escanear &biblioteca"), self)
         action_scan.triggered.connect(self._on_scan_library)
@@ -576,7 +615,13 @@ class MainWindow(QMainWindow):
         self._action_view_radio.setCheckable(True)
         self._action_view_radio.triggered.connect(lambda: self._set_view(VIEW_RADIO))
         self._register_shortcut("view_radio", self._action_view_radio)
-        self._action_view_downloads = QAction(tr("&Descargas"), self)
+        self._action_view_radio_favorites = QAction(tr("Radios (★)"), self)
+        self._action_view_radio_favorites.setCheckable(True)
+        self._action_view_radio_favorites.triggered.connect(
+            lambda: self._set_view(VIEW_RADIO_FAVORITOS)
+        )
+        self._register_shortcut("view_radio_favorites", self._action_view_radio_favorites)
+        self._action_view_downloads = QAction(tr("Descargar canciones"), self)
         self._action_view_downloads.setCheckable(True)
         self._action_view_downloads.triggered.connect(lambda: self._set_view(VIEW_DESCARGAS))
         self._register_shortcut("view_downloads", self._action_view_downloads)
@@ -585,10 +630,12 @@ class MainWindow(QMainWindow):
         view_group.addAction(self._action_view_canciones)
         view_group.addAction(self._action_view_favoritos)
         view_group.addAction(self._action_view_radio)
+        view_group.addAction(self._action_view_radio_favorites)
         view_group.addAction(self._action_view_downloads)
         view_menu.addAction(self._action_view_canciones)
         view_menu.addAction(self._action_view_favoritos)
         view_menu.addAction(self._action_view_radio)
+        view_menu.addAction(self._action_view_radio_favorites)
         view_menu.addAction(self._action_view_downloads)
 
         view_menu.addSeparator()
@@ -657,8 +704,19 @@ class MainWindow(QMainWindow):
         # --- menú Historial: ranking mensual (siempre visible) ---
         history_menu = self.menuBar().addMenu(tr("&Historial"))
         action_history = QAction(tr("Ver historial del mes"), self)
-        action_history.triggered.connect(self._on_show_history)
+        action_history.triggered.connect(lambda: self._on_show_history("ranking"))
         history_menu.addAction(action_history)
+        action_searches = QAction(tr("Ver búsquedas"), self)
+        action_searches.triggered.connect(lambda: self._on_show_history("searches"))
+        history_menu.addAction(action_searches)
+        action_downloads = QAction(tr("Ver descargas"), self)
+        action_downloads.triggered.connect(lambda: self._on_show_history("downloads"))
+        history_menu.addAction(action_downloads)
+
+        help_menu = self.menuBar().addMenu(tr("A&yuda"))
+        action_welcome = QAction(tr("Guía de inicio"), self)
+        action_welcome.triggered.connect(self._on_show_welcome)
+        help_menu.addAction(action_welcome)
 
         self._build_shortcuts()
 
@@ -867,6 +925,7 @@ class MainWindow(QMainWindow):
         self._radio_panel.search_requested.connect(self._on_radio_search)
         self._download_panel.preview_requested.connect(self._on_download_preview)
         self._download_panel.download_requested.connect(self._on_download_requested)
+        self._download_panel.status_message.connect(self._on_download_status)
 
         if not player.is_available:
             self.statusBar().showMessage(player.backend_error or tr("Audio no disponible"), 0)
@@ -882,16 +941,36 @@ class MainWindow(QMainWindow):
             ),
         )
         if paths:
-            self._last_folder = str(Path(paths[0]).parent)
+            self._remember_last_folder(str(Path(paths[0]).parent), persist=False)
         self._add_paths(paths)
+
+    def _choose_directory(self, title: str) -> str | None:
+        """Pide una carpeta y devuelve la actual si se acepta sin seleccionar otra.
+
+        QFileDialog puede devolver una lista vacía al aceptar la carpeta en la
+        que ya está (por ejemplo «Carpeta personal»); en ese caso se usa la
+        carpeta actual del diálogo en vez de cancelar la acción.
+        """
+        start = self._last_folder
+        if not start or not Path(start).expanduser().is_dir():
+            start = str(Path.home())
+        dialog = QFileDialog(self, title, start)
+        dialog.setFileMode(QFileDialog.FileMode.Directory)
+        dialog.setOption(QFileDialog.Option.ShowDirsOnly, True)
+        dialog.setAcceptMode(QFileDialog.AcceptMode.AcceptOpen)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        selected = dialog.selectedFiles()
+        folder = selected[0] if selected else dialog.directory().absolutePath()
+        return str(folder) if folder else None
 
     def _on_open_folder(self) -> None:
         if self._folder_loader is not None and self._folder_loader.isRunning():
             return
-        folder = QFileDialog.getExistingDirectory(self, tr("Abrir carpeta"), self._last_folder)
-        if not folder:
+        folder = self._choose_directory(tr("Abrir carpeta"))
+        if not folder or not self._folder_allowed(folder):
             return
-        self._last_folder = folder
+        self._remember_last_folder(folder)
         self._action_open_folder.setEnabled(False)
         self.statusBar().showMessage(tr("Escaneando {folder} ...").format(folder=folder), 0)
         loader = _FolderLoader(folder, self)
@@ -942,13 +1021,58 @@ class MainWindow(QMainWindow):
         """Pide una carpeta al usuario y la escanea (para añadir otra nueva)."""
         if self._scanner is not None and self._scanner.isRunning():
             return
-        folder = QFileDialog.getExistingDirectory(
-            self, tr("Escanear carpeta para la biblioteca"), self._last_folder
-        )
-        if not folder:
+        folder = self._choose_directory(tr("Escanear carpeta para la biblioteca"))
+        if not folder or not self._folder_allowed(folder):
             return
-        self._last_folder = folder
+        self._remember_last_folder(folder)
         self._start_scan(folder)
+
+    def _on_find_songs(self) -> None:
+        """Archivo → Buscar canciones: pregunta siempre dónde buscar."""
+        if self._scanner is not None and self._scanner.isRunning():
+            self.statusBar().showMessage(tr("Ya hay un escaneo en curso"), ERROR_TIMEOUT_MS)
+            return
+        folder = self._choose_directory(tr("Buscar canciones"))
+        if not folder or not self._folder_allowed(folder):
+            return
+        self._remember_last_folder(folder)
+        self._start_scan(folder)
+
+    def _remember_last_folder(self, folder: str, *, persist: bool = True) -> None:
+        value = str(Path(folder).expanduser())
+        self._last_folder = value
+        if persist:
+            self._settings.last_folder = value
+
+    def _folder_allowed(self, folder: str) -> bool:
+        """Comprueba que la carpeta existe y que el sistema permite leerla.
+
+        Cualquier carpeta elegida por la persona usuaria vale si sus permisos
+        reales lo permiten: no se restringe por estar fuera de la carpeta
+        personal ni por ser una ruta del sistema.
+        """
+        try:
+            resolved = Path(folder).expanduser().resolve()
+        except OSError:
+            resolved = Path(folder).expanduser()
+        if not resolved.is_dir():
+            QMessageBox.information(
+                self,
+                tr("Carpeta no encontrada"),
+                tr("La carpeta ya no existe o no se puede abrir: {folder}").format(folder=resolved),
+            )
+            return False
+        if not os.access(resolved, os.R_OK | os.X_OK):
+            QMessageBox.information(
+                self,
+                tr("Sin permisos"),
+                tr(
+                    "PyAmp no tiene permisos para leer esa carpeta: {folder}\n"
+                    "Revisa sus permisos o elige otra."
+                ).format(folder=resolved),
+            )
+            return False
+        return True
 
     def _start_scan(self, folder: str) -> None:
         if self._scanner is not None and self._scanner.isRunning():
@@ -1031,6 +1155,15 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(message, ERROR_TIMEOUT_MS)
         self._songs_table.refresh()
         self._favorites_table.refresh()
+        if not self._scan_queue and summary.get("errors"):
+            QMessageBox.warning(
+                self,
+                tr("Errores al escanear"),
+                tr(
+                    "El escaneo terminó con {errors} error(es). Revisa los archivos "
+                    "dañados o sin permisos."
+                ).format(errors=summary["errors"]),
+            )
 
     def _record_library_play(self, track: object) -> None:
         if not isinstance(track, Track) or not track.path:
@@ -1045,7 +1178,11 @@ class MainWindow(QMainWindow):
     def _on_library_track_activated(self, track: object, context: object) -> None:
         if not isinstance(track, Track) or not isinstance(context, list):
             return
+        source = self.sender()
         tracks = [t for t in context if isinstance(t, Track)]
+        if isinstance(source, SongsTable) and source.search_term:
+            tracks = source.playback_tracks()
+            source.clear_search()
         if not tracks:
             return
         try:
@@ -1054,6 +1191,8 @@ class MainWindow(QMainWindow):
             start = 0
         self._restore_preview_resume(track)
         self._player.replace_playlist(tracks, start)
+        if isinstance(source, SongsTable):
+            source.select_track(track)
         logger.info(
             "Biblioteca: reproduciendo %r (%d pistas en contexto)",
             track.display_title,
@@ -1067,13 +1206,16 @@ class MainWindow(QMainWindow):
         )
 
     def _cover_for(self, track: Track) -> str | None:
-        if track.cover_path:
+        if track.cover_path and Path(track.cover_path).is_file():
             return track.cover_path
         try:
-            return extract_cover(track.path)
+            cover = extract_cover(track.path)
         except Exception as exc:  # noqa: BLE001 - la música no se detiene
             logger.debug("Sin carátula para %s: %s", track.path, exc)
             return None
+        if cover:
+            track.cover_path = cover
+        return cover
 
     def _add_paths(self, paths: list[str]) -> None:
         if not paths:
@@ -1281,7 +1423,6 @@ class MainWindow(QMainWindow):
     def _on_track_changed(self, track: object) -> None:
         if isinstance(track, Track):
             self._show_track(track)
-            self._ensure_online_lyrics(track)
 
     def _show_track(self, track: Track) -> None:
         self._label_title.setText(track.display_title)
@@ -1316,6 +1457,11 @@ class MainWindow(QMainWindow):
                 logger.debug("Sin estado de favorito: %s", exc)
         self._button_favorite.setChecked(favorite)
         self._button_lyrics.setEnabled("://" not in track.path and bool(track.path))
+        self._update_now_playing(track, cover)
+        if self._stacked.currentIndex() == 0:
+            self._songs_table.select_track(track)
+        elif self._stacked.currentIndex() == 1:
+            self._favorites_table.select_track(track)
 
         if self._lyrics_window is not None and self._lyrics_window.isVisible():
             self._lyrics_window.show_track(track)
@@ -1341,6 +1487,8 @@ class MainWindow(QMainWindow):
         self._button_favorite.setEnabled(False)
         self._button_favorite.setChecked(False)
         self._button_lyrics.setEnabled(False)
+        if self._now_playing_window is not None:
+            self._now_playing_window.set_track(None, None)
         if self._mpris is not None:
             self._mpris.update_metadata("")
 
@@ -1363,6 +1511,8 @@ class MainWindow(QMainWindow):
         self._button_prev.setEnabled(state != STATE_STOPPED)
         self._button_next.setEnabled(state != STATE_STOPPED)
         self._spectrum.set_playing(playing)
+        if self._now_playing_window is not None:
+            self._now_playing_window.set_playing(playing)
         self._update_radio_song_button()
         if self._mpris is not None:
             self._mpris.update_playback_status()
@@ -1465,9 +1615,14 @@ class MainWindow(QMainWindow):
             self._stacked.setCurrentIndex(1)
             self._favorites_table.refresh()  # ★ puede haber cambiado
             action = self._action_view_favoritos
-        elif mode == VIEW_RADIO:
+        elif mode in {VIEW_RADIO, VIEW_RADIO_FAVORITOS}:
             self._stacked.setCurrentIndex(2)
-            action = self._action_view_radio
+            self._radio_panel.set_favorites_only(mode == VIEW_RADIO_FAVORITOS)
+            action = (
+                self._action_view_radio_favorites
+                if mode == VIEW_RADIO_FAVORITOS
+                else self._action_view_radio
+            )
         elif mode == VIEW_DESCARGAS:
             self._stacked.setCurrentIndex(3)
             action = self._action_view_downloads
@@ -1476,11 +1631,12 @@ class MainWindow(QMainWindow):
             self._stacked.setCurrentIndex(0)
             action = self._action_view_canciones
         action.setChecked(True)
-        self._update_radio_controls(mode == VIEW_RADIO)
+        radio_mode = mode in {VIEW_RADIO, VIEW_RADIO_FAVORITOS}
+        self._update_radio_controls(radio_mode)
         favorites = mode == VIEW_FAVORITOS
         self._button_export_favorites.setVisible(favorites)
         self._button_import_favorites.setVisible(favorites)
-        if mode == VIEW_RADIO:
+        if radio_mode:
             # Al entrar en Radio sin reproducción no se arrastra la canción
             # anterior: la cabecera vuelve a su estado de reposo.
             if self._player.state == STATE_STOPPED and not self._player.is_stream:
@@ -1503,6 +1659,7 @@ class MainWindow(QMainWindow):
         self._button_favorite.setVisible(not radio)
         self._button_lyrics.setVisible(not radio)
         self._button_radio_song.setVisible(radio)
+        self._button_radio_favorite.setVisible(radio)
         self._update_radio_song_button()
         self._update_time_label(self._slider_seek.value())
 
@@ -1519,10 +1676,19 @@ class MainWindow(QMainWindow):
     def _on_radio_play(self, station: object) -> None:
         if not isinstance(station, RadioStation):
             return
-        previous = self._radio_station
+        current = self._player.current_track
+        playing_url = current.path if current is not None else ""
+        if (
+            self._player.is_stream
+            and playing_url == station.url
+            and self._player.state != STATE_STOPPED
+        ):
+            self.statusBar().showMessage(
+                tr("Ya está sonando: {name}").format(name=station.name), ERROR_TIMEOUT_MS
+            )
+            return
         self._radio_station = station
-        if previous is None or previous.url != station.url:
-            # La foto de la emisora anterior no debe verse en la nueva.
+        if playing_url != station.url:
             self._radio_art_path = ""
             self._radio_art_url = ""
         if self._player.play_stream(station.url, station.name, tr("Radio online")):
@@ -1533,7 +1699,7 @@ class MainWindow(QMainWindow):
                 "country": station.country,
                 "favicon": station.favicon,
             }
-            self._radio_panel.show_message(tr("Reproduciendo {name}").format(name=station.name))
+            self._button_radio_favorite.setChecked(self._radio.is_favorite(station.url))
             self.statusBar().showMessage(
                 tr("▶ {name} (radio)").format(name=station.name), ERROR_TIMEOUT_MS
             )
@@ -1702,12 +1868,14 @@ class MainWindow(QMainWindow):
             )
         except Exception as exc:  # noqa: BLE001 - la búsqueda no debe romper nada
             logger.warning("No se pudo guardar la búsqueda: %s", exc)
-        duration = format_time(result.duration_ms) if result.duration_ms > 0 else "—"
-        body = tr("Nombre: {name}\nArtista: {artist}\nDuración: {duration}\nEnlace: {link}").format(
+        duration = format_duration(result.duration_ms) if result.duration_ms > 0 else "—"
+        body = tr(
+            "Nombre: {name}\nArtista: {artist}\nDuración: {duration}\n"
+            "Puedes verla en Historial → Búsquedas."
+        ).format(
             name=result.title,
             artist=result.artist or tr("Artista desconocido"),
             duration=duration,
-            link=result.link or "—",
         )
         self._notifier.notify(tr("Canción encontrada"), body)
         self.statusBar().showMessage(
@@ -1731,11 +1899,17 @@ class MainWindow(QMainWindow):
         self._update_radio_song_button()
 
     def _download_folder(self) -> Path:
-        for folder in reversed(self._settings.library_folders):
-            path = Path(folder).expanduser()
-            if path.is_dir():
+        candidates = [
+            Path(folder).expanduser() for folder in reversed(self._settings.library_folders)
+        ]
+        candidates.extend((Path.home() / "Música", Path.home()))
+        for path in candidates:
+            if path.is_dir() and os.access(path, os.W_OK):
                 return path
         return Path.home()
+
+    def _on_download_status(self, text: str) -> None:
+        self.statusBar().showMessage(text, 0)
 
     def _on_download_search(self, entry: object) -> None:
         if not isinstance(entry, dict):
@@ -1750,12 +1924,16 @@ class MainWindow(QMainWindow):
         if not result.title:
             return
         folder = self._download_folder()
-        self.statusBar().showMessage(
-            tr("Descargando «{name}» en {folder}…").format(name=result.title, folder=folder),
-            0,
-        )
+        message = tr("Descargando «{name}» en {folder}…").format(name=result.title, folder=folder)
+        self.statusBar().showMessage(message, 0)
+        self._download_panel.set_status(message)
         worker = SongDownloadWorker(result, folder, self)
         self._download_workers.add(worker)
+        worker.progress.connect(
+            lambda percent, name=result.title: self._download_panel.set_status(
+                tr("Descargando {name}… {percent}%").format(name=name, percent=percent)
+            )
+        )
         worker.finished_ok.connect(self._on_download_finished)
         worker.failed.connect(self._on_download_failed)
         worker.finished.connect(lambda w=worker: self._on_download_worker_finished(w))
@@ -1910,7 +2088,25 @@ class MainWindow(QMainWindow):
     def _on_radio_selection(self, station: object) -> None:
         if isinstance(station, RadioStation):
             self._radio_station = station
+            self._button_radio_favorite.setChecked(self._radio.is_favorite(station.url))
             self._refresh_station_visual()
+
+    def _on_radio_favorite_clicked(self) -> None:
+        station = self._radio_station or self._radio_panel.selected_station()
+        if station is None:
+            self._button_radio_favorite.setChecked(False)
+            return
+        favorite = self._radio.toggle_favorite(station.url)
+        self._radio_panel.refresh()
+        self._button_radio_favorite.setChecked(favorite)
+        self.statusBar().showMessage(
+            (
+                tr("★ {name} añadida a favoritos").format(name=station.name)
+                if favorite
+                else tr("★ {name} quitada de favoritos").format(name=station.name)
+            ),
+            ERROR_TIMEOUT_MS,
+        )
 
     def _show_station_badge(self, name: str) -> None:
         self._cover_label.setVisible(self._settings.show_cover)
@@ -1919,6 +2115,37 @@ class MainWindow(QMainWindow):
         self._cover_label.set_station_badge(
             name, self._theme.color("accent"), self._theme.color("accent_text")
         )
+
+    def _show_now_playing_window(self) -> None:
+        window = self._now_playing_window
+        if window is None:
+            window = NowPlayingWindow(self)
+            window.previous_requested.connect(self._on_prev)
+            window.play_pause_requested.connect(self._on_play_clicked)
+            window.next_requested.connect(self._on_next)
+            window.destroyed.connect(self._on_now_playing_destroyed)
+            self._now_playing_window = window
+        track = self._player.current_track
+        cover = None
+        if track is not None:
+            if "://" in track.path:
+                if self._radio_art_url == track.path:
+                    cover = self._radio_art_path or None
+            else:
+                cover = self._cover_for(track)
+        window.set_track(track, cover)
+        window.set_playing(self._player.state == STATE_PLAYING)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+    def _update_now_playing(self, track: Track, cover: str | None) -> None:
+        window = self._now_playing_window
+        if window is not None and window.isVisible():
+            window.set_track(track, cover)
+
+    def _on_now_playing_destroyed(self, *_args: Any) -> None:
+        self._now_playing_window = None
 
     def _on_songs_action(self, action: str, track: object) -> None:
         if not isinstance(track, Track) or not track.path:
@@ -2045,6 +2272,7 @@ class MainWindow(QMainWindow):
             version=__version__,
             library_stats=stats,
             parent=self,
+            theme=self._active_theme,
         )
         dialog.apply_language.connect(self._on_apply_language)
         dialog.apply_settings.connect(self._apply_notification_settings)
@@ -2060,6 +2288,7 @@ class MainWindow(QMainWindow):
         dialog.erase_main_data.connect(self._on_erase_main_data)
         dialog.export_dx1_requested.connect(self._on_export_dx1)
         dialog.import_dx1_requested.connect(self._on_import_dx1)
+        dialog.uninstall_requested.connect(self._on_uninstall_requested)
         self._restart_after_settings = False
         dialog.exec()
         if getattr(self, "_restart_after_settings", False):
@@ -2071,7 +2300,7 @@ class MainWindow(QMainWindow):
             target = export_dx1(path, self._settings, self._library, self._radio)
         except OSError:
             logger.exception("no se pudo exportar la configuración")
-            QMessageBox.warning(self, tr("Error"), tr("No se pudo escribir el archivo .dx1."))
+            QMessageBox.warning(self, tr("Error"), tr("No se pudo escribir el archivo .json."))
             return
         QMessageBox.information(
             self,
@@ -2093,7 +2322,7 @@ class MainWindow(QMainWindow):
             summary = import_dx1(path, self._settings)
         except (OSError, ValueError, TypeError):
             logger.exception("no se pudo importar la configuración")
-            QMessageBox.warning(self, tr("Error"), tr("El archivo no es un .dx1 válido."))
+            QMessageBox.warning(self, tr("Error"), tr("El archivo no es un .json válido."))
             return
         QMessageBox.information(
             self,
@@ -2132,6 +2361,22 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(FACTORY_RESET_CLOSE_DELAY_MS, self._quit_after_factory_reset)
 
     def _quit_after_factory_reset(self) -> None:
+        self.close()
+        QApplication.quit()
+
+    def _on_uninstall_requested(self) -> None:
+        from app.utils.uninstaller import schedule_uninstall
+
+        result = schedule_uninstall()
+        if not result.ok:
+            QMessageBox.warning(self, tr("Desinstalar PyAmp"), result.message)
+            return
+        # No guardar ajustes ni comprimir datos que se van a borrar al salir.
+        self._uninstall_pending = True
+        self.statusBar().showMessage(tr("Desinstalando PyAmp al cerrar…"))
+        QTimer.singleShot(0, self._quit_after_uninstall)
+
+    def _quit_after_uninstall(self) -> None:
         self.close()
         QApplication.quit()
 
@@ -2448,33 +2693,32 @@ class MainWindow(QMainWindow):
         self._apply_theme(get_theme(theme_id), save=True)
 
     def _change_theme(self, theme_id: str) -> None:
-        """Cambia de tema reiniciando PyAmp: nunca en caliente.
-
-        Aplicarlo en caliente dejaba la interfaz a medias (colores y tamaños
-        de botones sin sincronizar). El tema elegido se guarda en la RAM
-        (ver ``app/core/pending_theme.py``), la app se reinicia y al volver
-        ya entra con él, limpio; el temporal se borra al arrancar.
-        """
+        """Aplica el tema al instante, sin cerrar ni reiniciar PyAmp."""
         theme_id = str(theme_id or "").strip()
         if not theme_id or theme_id == self._settings.theme_id:
             return
-        save_pending_theme(theme_id)
-        self._settings.theme_id = theme_id
-        self.statusBar().showMessage(tr("Aplicando tema… PyAmp se reiniciará"), 3000)
-        # Tiempo a que el diálogo/acción termine de cerrarse antes de salir.
-        QTimer.singleShot(400, self._restart_app)
+        self._apply_theme(get_theme(theme_id), save=True)
+        self.statusBar().showMessage(tr("Tema aplicado"), 3000)
 
     def _apply_theme(self, theme: Theme, *, save: bool = True) -> None:
         self._theme = theme
+        active = theme
+        if theme.id == SYSTEM_THEME_ID:
+            active = replace(theme, colors={**theme.colors, **self._system_palette_colors()})
+        self._active_theme = active
         app = QApplication.instance()
         if isinstance(app, QApplication):
-            app.setStyleSheet(theme.qss)  # vacío si es «native» (estilo del sistema)
-        self._header_panel.setStyleSheet(theme.header_stylesheet())
+            app.setStyleSheet(theme.qss + tabs_stylesheet(active))
+            for widget in app.allWidgets():
+                if isinstance(widget, QTabWidget):
+                    widget.setStyleSheet(tabs_stylesheet(active))
+        self._header_panel.setStyleSheet(active.header_stylesheet())
         self._spectrum.set_hue(theme.spectrum_hue)
         # El fondo del espectro iguala el de la cabecera (como en Verde terminal):
         # así Arena clara y los temas personalizados no muestran costura.
-        self._spectrum.set_spectrum_colors(theme.color("header_bg"), theme.color("spectrum_line"))
+        self._spectrum.set_spectrum_colors(active.color("header_bg"), active.color("spectrum_line"))
         self._refresh_icon_buttons()
+        self._repolish_widgets()
         action = self._theme_actions.get(theme.id)
         if action is not None:
             action.setChecked(True)
@@ -2483,6 +2727,51 @@ class MainWindow(QMainWindow):
         if self._radio_station is not None:
             self._refresh_station_visual()
         logger.info("Tema aplicado: %s (%s)", theme.name, theme.id)
+
+    def _repolish_widgets(self) -> None:
+        app = QApplication.instance()
+        if not isinstance(app, QApplication):
+            return
+        for widget in app.allWidgets():
+            style = widget.style()
+            style.unpolish(widget)
+            style.polish(widget)
+            widget.update()
+
+    def _system_palette_colors(self) -> dict[str, str]:
+        """Colores de cabecera que siguen el claro/oscuro nativo del sistema."""
+        palette = self.palette()
+        window = palette.color(QPalette.ColorRole.Window).name()
+        text = palette.color(QPalette.ColorRole.WindowText).name()
+        base = palette.color(QPalette.ColorRole.Base).name()
+        button = palette.color(QPalette.ColorRole.Button).name()
+        highlight = palette.color(QPalette.ColorRole.Highlight).name()
+        highlighted_text = palette.color(QPalette.ColorRole.HighlightedText).name()
+        mid = palette.color(QPalette.ColorRole.Mid).name()
+        muted = palette.color(QPalette.ColorRole.PlaceholderText)
+        muted_name = muted.name() if muted.isValid() and muted.alpha() > 0 else text
+        return {
+            "header_bg": window,
+            "header_title": text,
+            "header_label": muted_name,
+            "header_format": muted_name,
+            "header_time": text,
+            "spectrum_bg": window,
+            "spectrum_line": highlight,
+            "window_bg": window,
+            "window_text": text,
+            "surface_bg": base,
+            "surface_alt": button,
+            "text_muted": muted_name,
+            "button_bg": button,
+            "button_hover": mid,
+            "button_border": mid,
+            "border": mid,
+            "accent": highlight,
+            "accent_text": highlighted_text,
+            "slider_groove": mid,
+            "slider_handle": highlight,
+        }
 
     # ------------------------------------------------- 0.1.6: aleatorio/repetir
     def _on_shuffle_toggled(self, checked: bool) -> None:
@@ -2528,7 +2817,7 @@ class MainWindow(QMainWindow):
         )
 
     # ------------------------------------------------------------- historial
-    def _on_show_history(self) -> None:
+    def _on_show_history(self, tab: str | bool = "ranking") -> None:
         # Con la llave de administrador desbloqueada no hay espera: el
         # ranking del mes se ve al instante («lo que tarda tiempo»).
         unlocked = bool(getattr(self, "_admin_unlocked", False))
@@ -2545,6 +2834,7 @@ class MainWindow(QMainWindow):
             searches=searches,
             downloads=downloads,
             parent=self,
+            theme=self._active_theme,
         )
         window.delete_requested.connect(self._on_history_delete_search)
         window.delete_download_requested.connect(self._on_history_delete_download)
@@ -2552,6 +2842,7 @@ class MainWindow(QMainWindow):
         window.clear_searches_requested.connect(self._on_clear_searches)
         window.clear_downloads_requested.connect(self._on_clear_downloads)
         window.clear_history_requested.connect(self._on_clear_history)
+        window.show_tab(tab if isinstance(tab, str) else "ranking")
         window.exec()
 
     def _on_history_delete_download(self, download_id: int) -> None:
@@ -2727,12 +3018,83 @@ class MainWindow(QMainWindow):
         track = self._player.current_track
         if track is None or not track.path or "://" in track.path:
             return
-        if self._lyrics_search is not None and self._lyrics_search.isRunning():
+        worker = self._lyrics_options_worker
+        if worker is not None and worker.isRunning():
             if self._lyrics_window is not None:
                 self._lyrics_window.set_searching(True)
-                self._lyrics_window.set_status(tr("Buscando letra en internet…"))
+                self._lyrics_window.set_status(tr("Buscando letras en internet…"))
             return
-        self._start_online_lyrics(track, force=True)
+        self._start_lyrics_options(track)
+
+    def _start_lyrics_options(self, track: Track) -> None:
+        worker = LyricsOptionsWorker(track, self)
+        self._lyrics_options_worker = worker
+        worker.options_ready.connect(self._on_lyrics_options_ready)
+        worker.missing.connect(self._on_lyrics_options_missing)
+        worker.failed.connect(self._on_lyrics_options_failed)
+        worker.finished.connect(self._on_lyrics_options_finished)
+        worker.finished.connect(worker.deleteLater)
+        if self._lyrics_window is not None:
+            self._lyrics_window.set_searching(True)
+            self._lyrics_window.set_status(tr("Buscando letras en internet…"))
+        worker.start()
+
+    def _on_lyrics_options_ready(self, options: object) -> None:
+        current = self._player.current_track
+        if current is None:
+            return
+        if not isinstance(options, list) or not options:
+            self._on_lyrics_options_missing(current.path)
+            return
+        if self._lyrics_window is not None:
+            self._lyrics_window.set_searching(False)
+            self._lyrics_window.show_candidates(options)
+
+    def _on_lyrics_options_missing(self, track_path: str) -> None:
+        current = self._player.current_track
+        if current is None or current.path != track_path:
+            return
+        if self._lyrics_window is not None:
+            self._lyrics_window.set_searching(False)
+            self._lyrics_window.set_manual_search_available(True)
+            self._lyrics_window.set_status(tr("No se encontraron letras para esta canción"))
+
+    def _on_lyrics_options_failed(self, track_path: str) -> None:
+        current = self._player.current_track
+        if current is None or current.path != track_path:
+            return
+        if self._lyrics_window is not None:
+            self._lyrics_window.set_searching(False)
+            self._lyrics_window.set_manual_search_available(True)
+            self._lyrics_window.set_status(
+                tr("No se pudo conectar con el buscador de letras. Inténtalo de nuevo.")
+            )
+
+    def _on_lyrics_options_finished(self) -> None:
+        self._lyrics_options_worker = None
+        if self._lyrics_window is not None:
+            self._lyrics_window.set_searching(False)
+
+    def _on_lyrics_candidate_chosen(self, candidate: object) -> None:
+        track = self._player.current_track
+        if track is None or not track.path or "://" in track.path:
+            return
+        try:
+            path = save_lyrics(track, candidate)  # type: ignore[arg-type]
+        except OSError:
+            try:
+                path = save_lyrics(track, candidate, destination=shared_path(track))  # type: ignore[arg-type]
+            except OSError as exc:  # noqa: BLE001 - la UI no debe romperse
+                logger.warning("No se pudo guardar la letra elegida: %s", exc)
+                self.statusBar().showMessage(
+                    tr("No se pudo guardar la letra elegida"), ERROR_TIMEOUT_MS
+                )
+                return
+        if self._lyrics_window is not None:
+            self._lyrics_window.show_track(track)
+        self.statusBar().showMessage(
+            tr("Letra guardada en {path}").format(path=path), ERROR_TIMEOUT_MS
+        )
 
     def _on_online_lyrics_found(self, track_path: str, lrc_path: str) -> None:
         current = self._player.current_track
@@ -2783,6 +3145,9 @@ class MainWindow(QMainWindow):
             self._lyrics_window.search_requested.connect(self._on_lyrics_search_requested)
             self._lyrics_window.manual_search_requested.connect(self._on_manual_lyrics_search)
             self._lyrics_window.refresh_requested.connect(self._sync_lyrics_position)
+            self._lyrics_window.candidate_chosen.connect(self._on_lyrics_candidate_chosen)
+            self._lyrics_window.play_requested.connect(self._on_play_clicked)
+            self._lyrics_window.stop_requested.connect(self._on_media_stop)
         window = self._lyrics_window
         track = self._player.current_track
         window.show_track(track)
@@ -2794,8 +3159,6 @@ class MainWindow(QMainWindow):
         ):
             window.set_searching(True)
             window.set_status(tr("Buscando letra en internet…"))
-        elif track is not None and self._needs_online_lyrics(track):
-            self._ensure_online_lyrics(track)
         window.show()
         window.raise_()
         window.activateWindow()
@@ -2858,7 +3221,7 @@ class MainWindow(QMainWindow):
         current = self._player.current_track
         if current is None or not current.path or "://" in current.path:
             return
-        if self._lyrics_search is not None and self._lyrics_search.isRunning():
+        if self._lyrics_options_worker is not None and self._lyrics_options_worker.isRunning():
             if self._lyrics_window is not None:
                 self._lyrics_window.set_status(tr("Espera a que termine la búsqueda actual…"))
             return
@@ -2870,7 +3233,7 @@ class MainWindow(QMainWindow):
         )
         if self._lyrics_window is not None:
             self._lyrics_window.set_manual_search_available(False)
-        self._start_online_lyrics(manual, force=True)
+        self._start_lyrics_options(manual)
 
     def _init_mpris(self) -> None:
         if sys.platform != "linux":
@@ -2904,7 +3267,9 @@ class MainWindow(QMainWindow):
             # Un flujo de radio no tiene duración: símbolo de infinito.
             self._label_time.setText("∞ / ∞")
             return
-        self._label_time.setText(f"{format_time(position_ms)} / {format_time(self._duration_ms)}")
+        self._label_time.setText(
+            f"{format_time(position_ms)} / {format_duration(self._duration_ms)}"
+        )
 
     def _update_mute_icon(self, muted: bool) -> None:
         standard = (
@@ -3020,6 +3385,15 @@ class MainWindow(QMainWindow):
                 # Se lanza tras el primer repintado: no debe frenar el arranque.
                 QTimer.singleShot(250, self._auto_scan_saved_folders)
 
+    def show_welcome_if_needed(self) -> None:
+        if self._settings.welcome_shown:
+            return
+        self._settings.welcome_shown = True
+        self._on_show_welcome()
+
+    def _on_show_welcome(self) -> None:
+        WelcomeDialog(self).exec()
+
     def _auto_scan_saved_folders(self) -> None:
         """Escaneo automático de las carpetas guardadas (al abrir la app).
 
@@ -3045,66 +3419,44 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event: object) -> None:  # noqa: N802
         super().resizeEvent(event)  # type: ignore[arg-type]
-        # El tope de la cabecera depende de la altura: si cambia (rotación de
-        # pantalla, maximizar en otro monitor) hay que recalcularlo.
-        if getattr(self, "_header_panel", None) is not None and self._is_big_window():
-            self._apply_header_cap()
 
     def _is_big_window(self) -> bool:
         """¿Ventana grande? (maximizada o pantalla completa)."""
         return bool(self.isMaximized() or self.isFullScreen())
 
     def _apply_header_cap(self) -> None:
-        """Tope de alto de la cabecera: como mucho ~1/3 de la ventana.
+        """La cabecera conserva siempre su tamaño natural.
 
-        Sin este tope, al maximizar el espectrograma se comía media pantalla
-        (el «fallo grave» de Alt+F11: barras gigantes y lista aplastada).
+        Antes se estiraba al maximizar y el espectrograma se comía media
+        pantalla; ahora la estética es idéntica en ventana normal y grande.
         """
         header = getattr(self, "_header_panel", None)
-        if header is None:
-            return
-        if not self._is_big_window():
-            header.setMaximumHeight(MAX_WIDGET_WIDTH)  # sin tope
-            return
-        central = self.centralWidget()
-        height = central.height() if central is not None else self.height()
-        header.setMaximumHeight(max(MIN_BIG_HEADER_PX, height // 3))
+        if header is not None:
+            header.setMaximumHeight(MAX_WIDGET_WIDTH)
 
     def _sync_fullscreen_layout(self) -> None:
-        """Ventana grande: la cabecera crece (con tope) y la rellena el espectro.
+        """Mantiene la estética original también a pantalla completa.
 
-        Las 11 barras son las mismas; solo cambia el tamaño. En ventana normal
-        vuelve el aspecto histórico (espectro de 120 px, sin tocar el ancho de
-        la columna de texto).
+        No se agranda la cabecera, ni el espectro, ni se reparten los
+        sobrantes: solo se actualiza el estado del menú Ver.
         """
+        action = getattr(self, "_action_fullscreen", None)
+        if action is not None:
+            action.setChecked(self._is_big_window())
         top_row = getattr(self, "_top_row", None)
         if top_row is None:
             return
+        self._central_layout.setStretch(self._header_index, 0)
+        self._header_v.setStretch(self._top_row_index, 0)
+        self._top_row.setStretch(self._spectrum_index, 0)
         item = top_row.itemAt(self._spectrum_index)
-        if item is None:
-            return
-        big = self._is_big_window() and bool(self._settings.show_spectrum)
-        self._apply_header_cap()
-        action = getattr(self, "_action_fullscreen", None)
-        if action is not None:
-            # setChecked no emite triggered, así que no se reentra aquí.
-            action.setChecked(self._is_big_window())
-        # Altura: el sobrante de la ventana se reparte entre cabecera y lista.
-        self._central_layout.setStretch(self._header_index, 1 if big else 0)
-        # Dentro de la cabecera, el sobrante de alto va a la fila de arriba.
-        self._header_v.setStretch(self._top_row_index, 1 if big else 0)
-        # Ancho: la columna de texto (peso 1) conserva lo que necesita y el
-        # espectrograma se queda con el resto del sobrante.
-        self._top_row.setStretch(self._spectrum_index, FULLSCREEN_SPECTRUM_STRETCH if big else 0)
-        spectrum = self._spectrum
-        if big:
-            item.setAlignment(Qt.AlignmentFlag(0))  # rellena el alto de la fila
-            spectrum.setMinimumWidth(SPECTRUM_WIDTH_PX)
-            spectrum.setMaximumWidth(MAX_WIDGET_WIDTH)
-            spectrum.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        else:
+        if item is not None:
             item.setAlignment(Qt.AlignmentFlag.AlignVCenter)
-            spectrum.setFixedWidth(SPECTRUM_WIDTH_PX)
+        self._spectrum.setMinimumWidth(SPECTRUM_WIDTH_PX)
+        self._spectrum.setMaximumWidth(SPECTRUM_WIDTH_PX)
+        self._spectrum.setFixedWidth(SPECTRUM_WIDTH_PX)
+        self._spectrum.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+        self._apply_header_cap()
         self._central_layout.invalidate()
         self._header_v.invalidate()
         self._top_row.invalidate()
@@ -3123,7 +3475,9 @@ class MainWindow(QMainWindow):
         self._sync_fullscreen_layout()
 
     def closeEvent(self, event: object) -> None:
-        if not self._factory_reset_pending:
+        if getattr(self, "_mpris_timer", None) is not None:
+            self._mpris_timer.stop()
+        if not self._factory_reset_pending and not self._uninstall_pending:
             self._save_playback_state()
             self._store_window_geometry()
             self._settings.playlist_paths = [track.path for track in self._player.playlist]
@@ -3141,6 +3495,8 @@ class MainWindow(QMainWindow):
         ):
             self._lyrics_search.terminate()
             self._lyrics_search.wait(1000)
+        if self._lyrics_options_worker is not None and self._lyrics_options_worker.isRunning():
+            self._lyrics_options_worker.wait(8000)
         if self._radio_song_search is not None and self._radio_song_search.isRunning():
             self._radio_song_search.wait(8000)
         if self._art_worker is not None and self._art_worker.isRunning():
@@ -3150,6 +3506,8 @@ class MainWindow(QMainWindow):
                 logger.warning("Descarga aún en curso al cerrar; se deja terminar el proceso")
         if self._lyrics_window is not None:
             self._lyrics_window.close()
+        if self._now_playing_window is not None:
+            self._now_playing_window.close()
         if self._mpris is not None:
             self._mpris.shutdown()
         self._spectrum.shutdown()
@@ -3158,7 +3516,8 @@ class MainWindow(QMainWindow):
             self._notifier.close_all()
         self._player.shutdown()
         self._library.close()
-        self._compress_on_exit()
+        if not self._factory_reset_pending and not self._uninstall_pending:
+            self._compress_on_exit()
         logger.info("Ventana cerrada; estado guardado")
         super().closeEvent(event)  # type: ignore[arg-type]
 

@@ -644,6 +644,98 @@ def search_lyrics(track: Track, timeout_s: int = REQUEST_TIMEOUT_S) -> OnlineLyr
     )
 
 
+def search_lyrics_options(track: Track, limit: int = 5) -> list[OnlineLyrics]:
+    if not track.path or "://" in track.path:
+        return []
+    stem = Path(track.path).stem
+    tag_title = (track.title or "").strip()
+    artist = (track.artist or track.albumartist or "").strip()
+    if _bad_artist(artist):
+        artist = ""
+    inferred_title, inferred_artist = _infer_title_artist(stem)
+    title = tag_title or inferred_title or stem
+    if not artist:
+        if inferred_artist:
+            artist = inferred_artist
+            if not tag_title:
+                title = inferred_title
+        elif " - " in title:
+            inferred_from_title, inferred_artist = _infer_title_artist(title)
+            inferred_from_title = clean_track_title(inferred_from_title)
+            if inferred_artist and not _looks_like_version_text(inferred_from_title):
+                title = inferred_from_title
+                artist = inferred_artist
+    if not title or not artist:
+        return []
+    title_variants = _title_variants(title, artist)
+    artist_variants = _artist_variants(artist)
+    if not title_variants or not artist_variants:
+        return []
+    primary_title = title_variants[0]
+    primary_artist = artist_variants[0]
+    best_title = title_variants[-1]
+    queries = [(primary_title, primary_artist)]
+    alternative = (best_title, primary_artist)
+    if alternative != queries[0]:
+        queries.append(alternative)
+    candidates: list[OnlineLyrics] = []
+    raw_candidates: list[OnlineLyrics] = []
+    for query_title, query_artist in queries:
+        try:
+            found = _search_candidates(query_title, query_artist)
+        except Exception as exc:  # noqa: BLE001 - se prueba la siguiente consulta
+            logger.info("Búsqueda de opciones de letra falló: %s", exc)
+            continue
+        raw_candidates = found
+        _merge_candidates(candidates, found)
+    for fallback_title in _unique_texts([best_title, primary_title]):
+        if len(candidates) >= limit:
+            break
+        try:
+            found = _search_candidates_by_title(fallback_title)
+        except Exception:  # noqa: BLE001 - la búsqueda por título es opcional
+            continue
+        _merge_candidates(candidates, found)
+    synced = [candidate for candidate in candidates if candidate.synced.strip()]
+    if not synced:
+        synced = [candidate for candidate in raw_candidates if candidate.synced.strip()]
+    scored: list[tuple[float, OnlineLyrics]] = []
+    for candidate in synced:
+        score_result = _candidate_score(
+            primary_title,
+            artist,
+            track.duration_ms,
+            candidate,
+            duration_tolerance_ms=RELAXED_DURATION_TOLERANCE_MS,
+        )
+        if score_result is not None:
+            scored.append((score_result[0], candidate))
+            continue
+        title_points, artist_points = max(
+            (
+                (title_score(primary_title, item_title), artist_score(artist, item_artist))
+                for item_title, item_artist in _candidate_pairs(candidate)
+            ),
+            key=lambda pair: pair[0] * 0.6 + pair[1] * 0.4,
+        )
+        if title_points > 0.0 and artist_points >= 0.5:
+            scored.append((title_points * 50.0 + artist_points * 35.0, candidate))
+    scored.sort(key=lambda item: item[0], reverse=True)
+    options: list[OnlineLyrics] = []
+    for _score, candidate in scored:
+        if candidate not in options:
+            options.append(candidate)
+        if len(options) >= limit:
+            break
+    if len(options) < 3:
+        for candidate in synced:
+            if candidate not in options:
+                options.append(candidate)
+            if len(options) >= min(5, limit):
+                break
+    return options
+
+
 def target_path(track: Track) -> Path:
     # Junto al audio: «Cancion.mp3» → «Cancion.lrc».
     return Path(track.path).with_suffix(".lrc")
@@ -703,6 +795,33 @@ def fetch_lyrics(track: Track, *, force: bool = False) -> Path | None:
         # Carpeta de música sin permiso de escritura: se usa la carpeta de datos.
         logger.warning("No se pudo guardar la letra junto a %s: %s", track.path, exc)
         return save_lyrics(track, lyrics, destination=shared)
+
+
+class LyricsOptionsWorker(QThread):
+
+    options_ready = Signal(list)
+    missing = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, track: Track, parent: object | None = None) -> None:
+        super().__init__(parent)  # type: ignore[arg-type]
+        self._track = track
+
+    @property
+    def track_path(self) -> str:
+        return self._track.path
+
+    def run(self) -> None:
+        try:
+            options = search_lyrics_options(self._track)
+        except Exception as exc:  # noqa: BLE001 - la red nunca debe romper nada
+            logger.info("Búsqueda de opciones de letra falló: %s", exc)
+            self.failed.emit(self._track.path)
+            return
+        if not options:
+            self.missing.emit(self._track.path)
+            return
+        self.options_ready.emit(options)
 
 
 class OnlineLyricsWorker(QThread):

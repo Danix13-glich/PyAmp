@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QTextBrowser
 
 import app.themes.manager as theme_manager
 from app.core.settings import Settings
@@ -28,8 +28,8 @@ def qapp() -> QApplication:
 # --------------------------------------------------------------- ajustes
 def test_window_size_defaults_and_clamp(tmp_path: Path) -> None:
     settings = Settings(tmp_path / "win.conf")
-    assert settings.window_width > 0
-    assert settings.window_height > 0
+    assert settings.window_width == 600
+    assert settings.window_height == 550
     settings.window_width = 5  # por debajo del mínimo
     settings.window_height = 999999  # por encima del máximo
     assert settings.window_width >= 480
@@ -41,6 +41,24 @@ def test_show_hidden_setting_roundtrip(tmp_path: Path) -> None:
     assert settings.show_hidden is False
     settings.show_hidden = True
     assert Settings(tmp_path / "hidden.conf").show_hidden is True
+
+
+def test_welcome_shown_setting_roundtrip(tmp_path: Path) -> None:
+    settings = Settings(tmp_path / "welcome.conf")
+    assert settings.welcome_shown is False
+    settings.welcome_shown = True
+    assert Settings(tmp_path / "welcome.conf").welcome_shown is True
+
+
+def test_welcome_dialog_explains_main_features(qapp: QApplication) -> None:
+    from app.ui.welcome_dialog import WelcomeDialog
+
+    dialog = WelcomeDialog()
+    browser = dialog.findChild(QTextBrowser)
+    assert browser is not None
+    text = browser.toPlainText()
+    for heading in ("Tu música", "Reproducción", "Letras", "Radio online", "Descargas"):
+        assert heading in text
 
 
 # ------------------------------------------------------------------ temas

@@ -104,7 +104,7 @@ class LyricsEditorDialog(QDialog):
 
         hint = QLabel(tr(HINT_TEXT))
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: #9e9ea6;")
+        hint.setProperty("muted", True)
         layout.addWidget(hint)
 
         self._editor = QPlainTextEdit()
@@ -116,19 +116,20 @@ class LyricsEditorDialog(QDialog):
         # --- sincronización interactiva: una línea = un botón ---
         lines_hint = QLabel(tr("Pulsa una línea mientras suena la canción para marcar su momento"))
         lines_hint.setWordWrap(True)
-        lines_hint.setStyleSheet("color: #9e9ea6;")
+        lines_hint.setProperty("muted", True)
         layout.addWidget(lines_hint)
 
         self._lines_host = QWidget()
         self._lines_layout = QVBoxLayout(self._lines_host)
         self._lines_layout.setContentsMargins(0, 0, 0, 0)
         self._lines_layout.setSpacing(4)
-        lines_scroll = QScrollArea()
-        lines_scroll.setWidgetResizable(True)
-        lines_scroll.setFrameShape(QFrame.Shape.NoFrame)
-        lines_scroll.setWidget(self._lines_host)
-        lines_scroll.setMinimumHeight(110)
-        layout.addWidget(lines_scroll, stretch=1)
+        self._lines_scroll = QScrollArea()
+        self._lines_scroll.setWidgetResizable(True)
+        self._lines_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._lines_scroll.setWidget(self._lines_host)
+        self._lines_scroll.setMinimumHeight(110)
+        self._line_buttons: dict[int, QPushButton] = {}
+        layout.addWidget(self._lines_scroll, stretch=1)
 
         transport = QHBoxLayout()
         self._button_play = QPushButton(tr("▶ Reproducir"))
@@ -166,6 +167,11 @@ class LyricsEditorDialog(QDialog):
             # Mientras se edita, al terminar la canción no se pasa a la
             # siguiente: queda en pausa esperando al usuario.
             player.hold_at_end = True
+            # Al editar la letra de la canción que ya está sonando, se vuelve
+            # al principio para marcar las líneas desde el minuto 00:00.
+            current = player.current_track
+            if current is not None and current.path == track.path and player.state == STATE_PLAYING:
+                player.seek(0)
 
         self._load_existing()
         self._refresh_lines()
@@ -196,8 +202,14 @@ class LyricsEditorDialog(QDialog):
         # Refresco diferido: no se reconstruyen los botones con cada tecla.
         self._refresh_timer.start()
 
+    @staticmethod
+    def _line_label(line: str) -> str:
+        return line if len(line) <= LINE_LABEL_MAX else f"{line[: LINE_LABEL_MAX - 1]}…"
+
     def _refresh_lines(self) -> None:
         """Dibuja un botón por cada línea no vacía de la letra."""
+        scroll = self._lines_scroll.verticalScrollBar()
+        scroll_value = scroll.value()
         while self._lines_layout.count():
             item = self._lines_layout.takeAt(0)
             if item is None:
@@ -206,18 +218,20 @@ class LyricsEditorDialog(QDialog):
             if widget is not None:
                 widget.setParent(None)
                 widget.deleteLater()
+        self._line_buttons.clear()
         for index, raw in enumerate(self._editor.toPlainText().split("\n")):
             line = raw.strip()
             if not line:
                 continue
-            label = line if len(line) <= LINE_LABEL_MAX else f"{line[: LINE_LABEL_MAX - 1]}…"
-            button = QPushButton(label)
+            button = QPushButton(self._line_label(line))
             button.setToolTip(tr("Pulsa para marcar el momento de esta línea"))
             button.clicked.connect(
                 lambda _checked=False, line_index=index: self._on_line_clicked(line_index)
             )
             self._lines_layout.addWidget(button)
+            self._line_buttons[index] = button
         self._lines_layout.addStretch(1)
+        scroll.setValue(scroll_value)
 
     def _on_line_clicked(self, line_index: int) -> None:
         player = self._player
@@ -237,12 +251,15 @@ class LyricsEditorDialog(QDialog):
         position = player.position_ms()
         cursor = QTextCursor(block)
         cursor.select(QTextCursor.SelectionType.LineUnderCursor)
-        cursor.insertText(stamp_line(block.text(), position))
+        stamped = stamp_line(block.text(), position)
+        cursor.insertText(stamped)
         self._dirty = True
         self._save_temp()
-        # Los botones se reconstruyen FUERA de la señal «clicked»: borrar el
-        # botón mientras se le pulsa cerraba o descolocaba la ventana.
-        QTimer.singleShot(0, self._refresh_lines)
+        # Actualiza solo este botón: reconstruir toda la lista mientras se
+        # pulsa desplazaba el panel de botones hacia abajo.
+        button = self._line_buttons.get(line_index)
+        if button is not None:
+            button.setText(self._line_label(stamped))
         self._label_feedback.setText(tr("Marcada a {time}").format(time=format_clock(position)))
 
     # --------------------------------------------------------- transporte

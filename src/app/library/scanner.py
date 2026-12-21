@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -74,46 +75,62 @@ class ScannerThread(QThread):
         seen: set[str] = set()
         processed = 0
 
-        for path in folder.rglob("*"):
+        def _walk_error(exc: OSError) -> None:
+            # /home y otras carpetas del sistema pueden contener directorios
+            # sin permiso: se omiten y el escaneo continúa con el resto.
+            logger.warning("Escáner: carpeta inaccesible: %s", exc)
+            summary["errors"] += 1
+
+        for current, _dirnames, filenames in os.walk(folder, onerror=_walk_error):
             if self._cancel_requested:
                 summary["cancelled"] = True
                 break
-            if not path.is_file() or path.suffix.lower() not in AUDIO_EXTENSIONS:
-                continue
-            summary["found"] += 1
-            resolved = str(path.resolve())
-            seen.add(resolved)
+            for filename in filenames:
+                if self._cancel_requested:
+                    summary["cancelled"] = True
+                    break
+                path = Path(current) / filename
+                if path.suffix.lower() not in AUDIO_EXTENSIONS:
+                    continue
+                summary["found"] += 1
+                resolved = str(path.resolve())
+                seen.add(resolved)
 
-            try:
-                stat = path.stat()
-                mtime = int(stat.st_mtime)
-                size = stat.st_size
-            except OSError as exc:
-                logger.warning("Escáner: no se pudo leer %s: %s", path, exc)
-                summary["errors"] += 1
-                continue
-
-            stored = existing.get(resolved)
-            processed += 1
-            if stored == (mtime, size):
-                summary["skipped"] += 1
-            else:
-                track = _read_track(path, resolved, mtime, size)
-                if track is None:
+                try:
+                    stat = path.stat()
+                    mtime = int(stat.st_mtime)
+                    size = stat.st_size
+                except OSError as exc:
+                    logger.warning("Escáner: no se pudo leer %s: %s", path, exc)
                     summary["errors"] += 1
-                else:
-                    upsert_track(conn, track, commit=False)
-                    summary["updated" if stored is not None else "added"] += 1
+                    continue
 
-            if processed % BATCH_SIZE == 0:
-                conn.commit()
-                self.progress.emit(processed, path.name)
+                stored = existing.get(resolved)
+                processed += 1
+                if stored == (mtime, size):
+                    summary["skipped"] += 1
+                else:
+                    track = _read_track(path, resolved, mtime, size)
+                    if track is None:
+                        summary["errors"] += 1
+                    else:
+                        upsert_track(conn, track, commit=False)
+                        summary["updated" if stored is not None else "added"] += 1
+
+                if processed % BATCH_SIZE == 0:
+                    conn.commit()
+                    self.progress.emit(processed, path.name)
+            if summary["cancelled"]:
+                break
 
         conn.commit()
         self.progress.emit(processed, "…")
 
-        if not summary["cancelled"]:
-            summary["removed"] = remove_missing_tracks(conn, set(seen))
+        # Si hubo carpetas o archivos ilegibles, no se borra nada de la base:
+        # una pista "no vista" puede estar en una carpeta sin permisos, no
+        # haber desaparecido. El usuario decide cuándo limpiar.
+        if not summary["cancelled"] and summary["errors"] == 0:
+            summary["removed"] = remove_missing_tracks(conn, set(seen), root=folder)
             cleanup_orphan_albums_artists(conn)
         logger.info(
             "Escáner finalizado: %(found)s encontradas, %(added)s añadidas, "

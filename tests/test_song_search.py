@@ -110,3 +110,152 @@ def test_search_online_song_devuelve_enlace_de_youtube(
     assert result is not None
     assert result.link == "https://www.youtube.com/watch?v=youtube123"
     assert "apple" not in result.link
+
+
+def test_search_online_song_rechaza_coincidencia_debil(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        song_search,
+        "_get_json",
+        lambda url: {
+            "results": [
+                {
+                    "trackName": "Otra canción",
+                    "artistName": "Otro artista",
+                    "trackTimeMillis": 120000,
+                }
+            ]
+        },
+    )
+
+    assert song_search.search_online_song("Artista Canción") is None
+
+
+def test_search_online_song_usa_deezer_si_itunes_no_coincide(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_get_json(url: str) -> dict[str, object]:
+        if "itunes" in url:
+            return {
+                "results": [
+                    {
+                        "trackName": "Otra canción",
+                        "artistName": "Otro artista",
+                        "trackTimeMillis": 120000,
+                    }
+                ]
+            }
+        return {
+            "data": [
+                {
+                    "title": "Canción",
+                    "artist": {"name": "Artista"},
+                    "duration": 180,
+                    "link": "https://deezer.example/cancion",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(song_search, "_get_json", fake_get_json)
+    monkeypatch.setattr(
+        song_search,
+        "find_youtube_url",
+        lambda query: "https://www.youtube.com/watch?v=deezer123",
+    )
+
+    result = song_search.search_online_song("Artista Canción")
+
+    assert result is not None
+    assert result.title == "Canción"
+    assert result.artist == "Artista"
+    assert result.link == "https://www.youtube.com/watch?v=deezer123"
+
+
+def test_score_acepta_titulo_con_artista_y_ruido_extra() -> None:
+    result = song_search.SongResult(
+        "Canción (Remastered)",
+        "Artista",
+        180000,
+        "",
+    )
+
+    assert song_search._score(result, "Artista - Canción") >= song_search.MATCH_THRESHOLD
+
+
+def test_query_variants_normaliza_raya_y_quita_ruido_de_emisora() -> None:
+    variants = song_search._query_variants("Artista — Canción (Live) - Radio")
+
+    assert "Artista Canción" in variants
+    assert "Canción Artista" in variants
+
+
+def test_search_online_song_puntua_la_variante_limpia(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_get_json(url: str) -> dict[str, object]:
+        if "itunes" not in url:
+            return {"data": []}
+        if "Emisora" in url:
+            return {
+                "results": [
+                    {
+                        "trackName": "Otra canción",
+                        "artistName": "Nadie",
+                        "trackTimeMillis": 1000,
+                    }
+                ]
+            }
+        return {
+            "results": [
+                {
+                    "trackName": "Canción",
+                    "artistName": "Artista",
+                    "trackTimeMillis": 180000,
+                }
+            ]
+        }
+
+    monkeypatch.setattr(song_search, "_get_json", fake_get_json)
+    monkeypatch.setattr(song_search, "find_youtube_url", lambda query: "https://youtu.be/ok")
+
+    result = song_search.search_online_song("Artista - Canción - Emisora")
+
+    assert result is not None
+    assert result.title == "Canción"
+    assert result.artist == "Artista"
+
+
+def test_search_online_song_prefiere_la_version_popular(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_get_json(url: str) -> dict[str, object]:
+        if "itunes" in url:
+            return {
+                "results": [
+                    {
+                        "trackName": "Todo De Ti",
+                        "artistName": "Cover Desconocido",
+                        "trackTimeMillis": 170000,
+                    }
+                ]
+            }
+        return {
+            "data": [
+                {
+                    "title": "Todo De Ti",
+                    "artist": {"name": "Rauw Alejandro"},
+                    "duration": 168,
+                    "link": "https://deezer.example/todo",
+                    "rank": 900000,
+                }
+            ]
+        }
+
+    monkeypatch.setattr(song_search, "_get_json", fake_get_json)
+    monkeypatch.setattr(song_search, "find_youtube_url", lambda query: "https://youtu.be/ok")
+
+    result = song_search.search_online_song("Todo De Ti")
+
+    assert result is not None
+    assert result.artist == "Rauw Alejandro"

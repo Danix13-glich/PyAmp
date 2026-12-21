@@ -70,6 +70,7 @@ class RadioPanel(QWidget):
     def __init__(self, radio: RadioLibrary, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._radio = radio
+        self._favorites_only = False
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -89,8 +90,8 @@ class RadioPanel(QWidget):
         top.addWidget(self._search, stretch=1)
         layout.addLayout(top)
 
-        self._table = QTableWidget(0, 3)
-        self._table.setHorizontalHeaderLabels([tr("Emisora"), tr("Género"), tr("País")])
+        self._table = QTableWidget(0, 4)
+        self._table.setHorizontalHeaderLabels([tr("Emisora"), tr("Género"), tr("País"), "★"])
         self._table.verticalHeader().setVisible(False)
         self._table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self._table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -103,8 +104,11 @@ class RadioPanel(QWidget):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+        self._table.setColumnWidth(3, 34)
         self._table.doubleClicked.connect(lambda *_: self._play_selected())
         self._table.itemSelectionChanged.connect(self._emit_selected)
+        self._table.cellClicked.connect(self._on_cell_clicked)
         layout.addWidget(self._table, stretch=1)
 
         buttons = QHBoxLayout()
@@ -142,13 +146,23 @@ class RadioPanel(QWidget):
 
         self.refresh()
 
+    def set_favorites_only(self, favorites_only: bool) -> None:
+        self._favorites_only = bool(favorites_only)
+        self.refresh()
+
     def refresh(self) -> None:
         has_any = bool(self._radio.stations())
         self._normal.setVisible(has_any)
         self._empty.setVisible(not has_any)
         if not has_any:
             return
-        stations = self._radio.search(self._search.text())
+        if self._favorites_only:
+            stations = self._radio.favorite_stations()
+            term = self._search.text().strip()
+            if term:
+                stations = [station for station in stations if station.matches(term)]
+        else:
+            stations = self._radio.search(self._search.text())
         self._table.blockSignals(True)
         self._table.setRowCount(0)
         for station in stations:
@@ -163,11 +177,18 @@ class RadioPanel(QWidget):
             self._table.setItem(
                 row, 2, QTableWidgetItem(tr(station.country) if station.country else "")
             )
+            favorite = QTableWidgetItem("★" if self._radio.is_favorite(station.url) else "☆")
+            favorite.setData(ROLE_STATION, station)
+            favorite.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._table.setItem(row, 3, favorite)
         self._table.blockSignals(False)
+        total = (
+            len(self._radio.favorite_stations())
+            if self._favorites_only
+            else len(self._radio.stations())
+        )
         self._status.setText(
-            tr("{shown} de {total} emisoras").format(
-                shown=len(stations), total=len(self._radio.stations())
-            )
+            tr("{shown} de {total} emisoras").format(shown=len(stations), total=total)
         )
 
     def selected_station(self) -> RadioStation | None:
@@ -202,6 +223,17 @@ class RadioPanel(QWidget):
         else:
             self._button_search.setText(tr("Buscar emisoras"))
             self._empty_hint.setText(tr("Aún no tienes emisoras. Busca las de tu zona."))
+
+    def _on_cell_clicked(self, row: int, column: int) -> None:
+        if column != 3:
+            return
+        item = self._table.item(row, 0)
+        if item is None:
+            return
+        station = item.data(ROLE_STATION)
+        if isinstance(station, RadioStation):
+            self._radio.toggle_favorite(station.url)
+            self.refresh()
 
     def _emit_selected(self) -> None:
         station = self.selected_station()
@@ -252,12 +284,26 @@ class RadioPanel(QWidget):
         menu = QMenu(self)
         action_play = menu.addAction(tr("Reproducir"))
         action_play.triggered.connect(lambda: self.play_requested.emit(station))
+        favorite = self._radio.is_favorite(station.url)
+        action_favorite = menu.addAction(
+            tr("Quitar de favoritos") if favorite else tr("Añadir a favoritos")
+        )
+        action_favorite.triggered.connect(lambda: self._toggle_favorite(station))
         menu.addSeparator()
         action_edit = menu.addAction(tr("Editar Valores"))
         action_edit.triggered.connect(lambda: self._edit_station(station))
         action_remove = menu.addAction(tr("Eliminar"))
         action_remove.triggered.connect(lambda: self._confirm_remove(station))
         menu.exec(self._table.viewport().mapToGlobal(position))
+
+    def _toggle_favorite(self, station: RadioStation) -> None:
+        favorite = self._radio.toggle_favorite(station.url)
+        self.refresh()
+        self._status.setText(
+            tr("★ {name} añadida a favoritos").format(name=station.name)
+            if favorite
+            else tr("★ {name} quitada de favoritos").format(name=station.name)
+        )
 
     def _edit_station(self, station: RadioStation | None) -> None:
         if station is None:

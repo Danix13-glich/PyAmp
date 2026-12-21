@@ -17,6 +17,20 @@ class CoverError(Exception):
     pass
 
 
+def _best_picture(pictures: Any) -> Any | None:
+    """Prefiere la portada frontal (type 3) y, si hay varias, la de más tamaño."""
+    items = [pic for pic in (pictures or []) if getattr(pic, "data", None)]
+    if not items:
+        return None
+    return max(
+        items,
+        key=lambda pic: (
+            getattr(pic, "type", 3) == 3,
+            len(bytes(getattr(pic, "data", b""))),
+        ),
+    )
+
+
 def _cover_bytes(audio: Any) -> tuple[bytes, str] | None:
     tags = audio.tags
     if tags is None:
@@ -29,20 +43,15 @@ def _cover_bytes(audio: Any) -> tuple[bytes, str] | None:
             pictures = getall("APIC")
         except Exception:  # noqa: BLE001 - IDs de tag malformados
             pictures = []
-        if pictures:
-            pic = pictures[0]
-            data = bytes(pic.data)
-            mime = str(pic.mime or "image/jpeg")
-            if data:
-                return data, mime
+        pic = _best_picture(pictures)
+        if pic is not None:
+            return bytes(pic.data), str(pic.mime or "image/jpeg")
 
     # FLAC / Ogg (Vorbis): lista de pictures o metadata_block_picture base64
     pictures = getattr(tags, "pictures", None)
-    if pictures:
-        pic = pictures[0]
-        data = bytes(pic.data)
-        if data:
-            return data, str(pic.mime or "image/jpeg")
+    pic = _best_picture(pictures)
+    if pic is not None:
+        return bytes(pic.data), str(getattr(pic, "mime", "") or "image/jpeg")
 
     try:
         block = tags.get("metadata_block_picture") if hasattr(tags, "get") else None
@@ -50,7 +59,10 @@ def _cover_bytes(audio: Any) -> tuple[bytes, str] | None:
         block = None
     if block:
         raw_value = block[0] if isinstance(block, (list, tuple)) and block else block
-        raw = raw_value if isinstance(raw_value, str) else str(raw_value)
+        if isinstance(raw_value, bytes):
+            raw = raw_value
+        else:
+            raw = str(raw_value).encode("ascii", errors="ignore")
         if raw:
             try:
                 from mutagen.flac import Picture
@@ -72,6 +84,149 @@ def _cover_bytes(audio: Any) -> tuple[bytes, str] | None:
             mime = "image/png" if data[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
             return data, mime
 
+    # APEv2 / WavPack / Monkey's Audio: Cover Art (Front) = "nombre\0bytes".
+    if hasattr(tags, "get"):
+        for key in ("Cover Art (Front)", "cover art (front)", "Cover Art"):
+            try:
+                value = tags.get(key)
+            except Exception:  # noqa: BLE001
+                value = None
+            if not value:
+                continue
+            entries = value if isinstance(value, (list, tuple)) else [value]
+            for entry in entries:
+                raw_value = getattr(entry, "value", entry)
+                if raw_value is None:
+                    continue
+                raw = bytes(raw_value)
+                if b"\x00" in raw:
+                    raw = raw.split(b"\x00", 1)[1]
+                if raw:
+                    mime = "image/png" if raw[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
+                    return raw, mime
+
+    return None
+
+
+_SIDECAR_NAMES = {
+    "cover",
+    "folder",
+    "front",
+    "album",
+    "albumart",
+    "albumartsmall",
+    "artwork",
+    "portada",
+    "caratula",
+    "caratula frontal",
+    "portada frontal",
+}
+_IMAGE_SUFFIXES = {
+    ".jpg",
+    ".jpeg",
+    ".jfif",
+    ".png",
+    ".webp",
+    ".bmp",
+    ".tif",
+    ".tiff",
+    ".gif",
+    ".avif",
+}
+_IMAGE_MIME = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".jfif": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+    ".gif": "image/gif",
+    ".avif": "image/avif",
+}
+_COVER_WORDS = (
+    "cover",
+    "folder",
+    "front",
+    "portada",
+    "caratula",
+    "artwork",
+    "albumart",
+    "album",
+)
+
+
+def _normalize_stem(stem: str) -> str:
+    return " ".join("".join(char if char.isalnum() else " " for char in stem.lower()).split())
+
+
+def _sidecar_cover(file_path: Path) -> tuple[bytes, str] | None:
+    """Busca una imagen de carátula junto al audio (cover.jpg, folder.png…)."""
+    folder = file_path.parent
+    audio_stem = _normalize_stem(file_path.stem)
+    known_names = {_normalize_stem(name) for name in _SIDECAR_NAMES}
+
+    def images_in(directory: Path) -> list[Path]:
+        try:
+            return [
+                entry
+                for entry in directory.iterdir()
+                if entry.is_file() and entry.suffix.lower() in _IMAGE_SUFFIXES
+            ]
+        except OSError:
+            return []
+
+    def is_cover_name(stem: str) -> bool:
+        return stem in known_names or any(
+            stem == word or stem.startswith(f"{word} ") or stem.startswith(f"{word}_")
+            for word in _COVER_WORDS
+        )
+
+    def read_image(candidate: Path) -> tuple[bytes, str] | None:
+        try:
+            data = candidate.read_bytes()
+        except OSError as exc:
+            logger.debug("No se pudo leer la carátula %s: %s", candidate.name, exc)
+            return None
+        if not data:
+            return None
+        return data, _IMAGE_MIME.get(candidate.suffix.lower(), "image/jpeg")
+
+    images = images_in(folder)
+    candidates = [
+        entry
+        for entry in images
+        if is_cover_name(_normalize_stem(entry.stem)) or _normalize_stem(entry.stem) == audio_stem
+    ]
+    if not candidates and len(images) == 1:
+        candidates = images
+    if candidates:
+        candidates.sort(
+            key=lambda entry: (
+                _normalize_stem(entry.stem) != audio_stem,
+                _normalize_stem(entry.stem) != "cover",
+                _normalize_stem(entry.stem) not in known_names,
+                entry.name.lower(),
+            )
+        )
+        for candidate in candidates:
+            found = read_image(candidate)
+            if found is not None:
+                return found
+
+    # Algunas bibliotecas guardan «Artist/Album/track.mp3» y la carátula en
+    # la carpeta del artista (Artist/cover.jpg). Solo se acepta un nombre
+    # inequívoco para no coger la foto de otro álbum.
+    parent = folder.parent
+    if parent != folder:
+        parent_covers = [
+            entry
+            for entry in images_in(parent)
+            if _normalize_stem(entry.stem) in {"cover", "folder", "front", "portada", "caratula"}
+        ]
+        if len(parent_covers) == 1:
+            return read_image(parent_covers[0])
     return None
 
 
@@ -83,19 +238,27 @@ def extract_cover(path: str | Path, dest_dir: str | Path | None = None) -> str |
     destination = Path(dest_dir) if dest_dir else COVERS_DIR
     destination.mkdir(parents=True, exist_ok=True)
 
+    found: tuple[bytes, str] | None = None
     try:
         audio = mutagen.File(str(file_path))
     except Exception as exc:  # noqa: BLE001
         logger.debug("extract_cover: mutagen falló en %s: %s", file_path.name, exc)
-        return None
-    if audio is None:
-        return None
-
-    found = _cover_bytes(audio)
+        audio = None
+    if audio is not None:
+        found = _cover_bytes(audio)
+    if found is None:
+        found = _sidecar_cover(file_path)
     if found is None:
         return None
     data, mime = found
-    extension = "png" if "png" in mime.lower() else "jpg"
+    extension = {
+        "image/png": "png",
+        "image/webp": "webp",
+        "image/bmp": "bmp",
+        "image/tiff": "tif",
+        "image/gif": "gif",
+        "image/avif": "avif",
+    }.get(mime.lower().split(";", 1)[0].strip(), "jpg")
     digest = hashlib.sha1(str(file_path.resolve()).encode("utf-8")).hexdigest()[:16]
     target = destination / f"{digest}.{extension}"
     if target.is_file():

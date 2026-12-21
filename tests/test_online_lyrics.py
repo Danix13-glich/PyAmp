@@ -486,3 +486,30 @@ def test_artist_score_admite_erratas_leves() -> None:
 def test_select_usa_el_artista_del_titulo_si_el_canal_no_coincide() -> None:
     candidate = _candidate(name="Måneskin - Beggin'", artist="7clouds", duration=210.0)
     assert online.select_lyrics("Beggin", "Månzskin", 211_566, [candidate]) is candidate
+
+
+def test_search_lyrics_options_returns_three_to_five_ranked(tmp_path: Path, monkeypatch) -> None:
+    candidates = [
+        _candidate(name="Song", artist="Artist", duration=200.0, synced="[00:01]A"),
+        _candidate(name="Song", artist="Artist", duration=205.0, synced="[00:01]B"),
+        _candidate(name="Song", artist="Artist", duration=210.0, synced="[00:01]C"),
+        _candidate(name="Song (Live)", artist="Artist", duration=201.0, synced="[00:01]D"),
+        _candidate(name="Song", artist="Other", duration=199.0, synced="[00:01]E"),
+        _candidate(name="Song", artist="Artist", duration=230.0, synced="[00:01]F"),
+    ]
+    monkeypatch.setattr(online, "_search_candidates", lambda *args, **kwargs: candidates)
+    monkeypatch.setattr(online, "_search_candidates_by_title", lambda *args, **kwargs: [])
+    track = Track(
+        path=str(tmp_path / "song.mp3"),
+        title="Song",
+        artist="Artist",
+        duration_ms=200_000,
+    )
+
+    options = online.search_lyrics_options(track)
+
+    assert 3 <= len(options) <= 5
+    assert options[0].duration_s == 200.0
+    assert len({(item.track_name, item.artist_name, item.duration_s) for item in options}) == len(
+        options
+    )

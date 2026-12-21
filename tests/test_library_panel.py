@@ -4,9 +4,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtGui import QKeySequence
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QHeaderView
 
 from app.core.player import Player
 from app.core.settings import (
@@ -17,6 +17,7 @@ from app.core.settings import (
 )
 from app.library.database import LibraryDatabase
 from app.library.models import Album, Track
+from app.lyrics.online import OnlineLyrics
 from app.ui.cover_widget import CoverLabel
 from app.ui.library_panel import (
     NO_ALBUM_LABEL,
@@ -27,9 +28,14 @@ from app.ui.library_panel import (
 from app.ui.lyrics_window import LyricsWindow, find_lrc_path, parse_lrc
 from app.ui.settings_dialog import SettingsDialog
 from app.ui.songs_table import (
+    COLUMN_ARTIST,
     COLUMN_DURATION,
     COLUMN_FAVORITE,
     COLUMN_NAME,
+    DURATION_WIDTH,
+    FAVORITE_WIDTH,
+    MIN_ARTIST_WIDTH,
+    MIN_NAME_WIDTH,
     SongsTable,
 )
 from app.ui.spectrum_widget import BAR_COUNT, CHUNK_FRAMES, SpectrumWidget
@@ -248,8 +254,9 @@ def test_selection_emits_track_album_and_none(panel: LibraryPanel) -> None:
 def test_cover_label_placeholder_and_load(qapp: QApplication, tmp_path: Path) -> None:
     label = CoverLabel()
     assert label.width() == 64 and label.height() == 64
-    assert label.pixmap().isNull()  # placeholder = texto, sin pixmap
-    assert label.text() == "♪"
+    assert not label.pixmap().isNull()
+    assert "border: none" in label.styleSheet()
+    assert label.text() == ""
 
     from PySide6.QtGui import QPixmap
 
@@ -263,9 +270,11 @@ def test_cover_label_placeholder_and_load(qapp: QApplication, tmp_path: Path) ->
     assert not label.pixmap().isNull()
 
     label.set_cover(None)
-    assert label.text() == "♪"
-    label.set_cover(tmp_path / "no-existe.png")  # ilegible → placeholder
-    assert label.text() == "♪"
+    assert label.text() == ""
+    assert not label.pixmap().isNull()
+    label.set_cover(tmp_path / "no-existe.png")
+    assert label.text() == ""
+    assert not label.pixmap().isNull()
 
 
 # ---------------------------------------------------------- replace_playlist
@@ -303,13 +312,43 @@ def songs(qapp: QApplication, db: LibraryDatabase) -> SongsTable:
 
 def test_songs_table_columns_and_rows(songs: SongsTable) -> None:
     model = songs.model
-    assert model.columnCount() == 5
+    assert model.columnCount() == 4
     assert model.rowCount() == 3
     assert model.headerData(0, Qt.Orientation.Horizontal) == "Nombre"
-    assert model.headerData(3, Qt.Orientation.Horizontal) == "Creación"
-    assert model.headerData(4, Qt.Orientation.Horizontal) == "★"
+    assert model.headerData(2, Qt.Orientation.Horizontal) == "Artista"
+    assert model.headerData(3, Qt.Orientation.Horizontal) == "★"
     # La vista usa el proxy (orden + filtro), no el modelo directamente.
     assert songs.view.model() is songs.proxy
+
+
+def test_songs_table_fits_columns_and_keeps_star_fixed(
+    qapp: QApplication, songs: SongsTable
+) -> None:
+    view = songs.view
+    header = view.horizontalHeader()
+    songs.show()
+    qapp.processEvents()
+
+    # Ventana ancha: las columnas se reparten el ancho disponible.
+    songs.resize(900, 300)
+    qapp.processEvents()
+    view._fit_columns()  # noqa: SLF001 - tests
+    assert header.sectionResizeMode(COLUMN_FAVORITE) == QHeaderView.ResizeMode.Fixed
+    assert view.columnWidth(COLUMN_FAVORITE) == FAVORITE_WIDTH
+    assert view.columnWidth(COLUMN_DURATION) == DURATION_WIDTH
+    assert view.columnWidth(COLUMN_NAME) >= MIN_NAME_WIDTH
+    assert view.columnWidth(COLUMN_ARTIST) >= MIN_ARTIST_WIDTH
+    assert sum(view.columnWidth(column) for column in range(4)) == view.viewport().width()
+
+    # Ventana estrecha: se respetan los mínimos y aparece scroll horizontal.
+    songs.resize(300, 300)
+    qapp.processEvents()
+    view._fit_columns()  # noqa: SLF001 - tests
+    assert view.columnWidth(COLUMN_NAME) == MIN_NAME_WIDTH
+    assert view.columnWidth(COLUMN_ARTIST) == MIN_ARTIST_WIDTH
+    assert view.columnWidth(COLUMN_FAVORITE) == FAVORITE_WIDTH
+    assert sum(view.columnWidth(column) for column in range(4)) > view.viewport().width()
+    songs.close()
 
 
 def test_songs_table_sorts_duration_by_milliseconds(songs: SongsTable) -> None:
@@ -689,6 +728,55 @@ def test_lyrics_window_offers_search_for_empty_lrc(qapp: QApplication, tmp_path:
     assert window.search_offered
 
 
+def test_lyrics_window_candidate_picker_preview_select_and_cancel(
+    qapp: QApplication, tmp_path: Path
+) -> None:
+    audio = tmp_path / "tema-opciones-test.mp3"
+    audio.write_bytes(b"")
+    window = LyricsWindow()
+    window.show_track(Track(path=str(audio), title="Tema", artist="Artista"))
+    options = [
+        OnlineLyrics("Tema", "Artista", 200.0, "[00:01]Primera", ""),
+        OnlineLyrics("Tema", "Artista", 201.0, "[00:01]Segunda", ""),
+        OnlineLyrics("Tema", "Otro", 202.0, "[00:01]Tercera", ""),
+    ]
+    window.show_candidates(options)
+
+    assert window._options.count() == 3  # noqa: SLF001 - tests
+    assert not window._candidate_footer.isHidden()  # noqa: SLF001 - tests
+    assert not window._options.isHidden()  # noqa: SLF001 - tests
+    assert window.entries == [(1000, "Primera")]
+
+    chosen: list[OnlineLyrics] = []
+    window.candidate_chosen.connect(chosen.append)
+    window._options.setCurrentRow(1)  # noqa: SLF001 - tests
+    assert window.entries == [(1000, "Segunda")]
+    window._button_select.click()  # noqa: SLF001 - tests
+    assert chosen == [options[1]]
+
+    window._button_cancel.click()  # noqa: SLF001 - tests
+    assert window._options.isHidden()  # noqa: SLF001 - tests
+    assert window._candidate_footer.isHidden()  # noqa: SLF001 - tests
+    assert window.showing_placeholder
+
+
+def test_lyrics_window_scrolls_synced_lyrics_to_start(qapp: QApplication, tmp_path: Path) -> None:
+    audio = tmp_path / "tema-scroll-test.mp3"
+    audio.write_bytes(b"")
+    (tmp_path / "tema-scroll-test.lrc").write_text(
+        "\n".join(f"[00:{index:02d}]Linea {index}" for index in range(60)),
+        encoding="utf-8",
+    )
+    window = LyricsWindow()
+    window.show()
+    window.show_track(Track(path=str(audio), title="Tema"))
+    qapp.processEvents()
+
+    assert window._list.count() == 60  # noqa: SLF001 - tests
+    assert window._list.verticalScrollBar().value() == 0  # noqa: SLF001 - tests
+    window.close()
+
+
 def test_lyrics_window_hides_placeholder_when_lrc_exists(
     qapp: QApplication, tmp_path: Path
 ) -> None:
@@ -705,7 +793,7 @@ def test_lyrics_window_hides_placeholder_when_lrc_exists(
 
 
 # ------------------------------------------------------- temas (0.1.6)
-def test_themes_load_three_including_current(
+def test_themes_load_four_including_current(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from app.themes import DEFAULT_THEME_ID, get_theme, load_themes
@@ -716,12 +804,16 @@ def test_themes_load_three_including_current(
     monkeypatch.setattr(theme_manager, "_cache", None)
 
     themes = load_themes()
-    assert len(themes) == 3
+    assert len(themes) == 4
     assert DEFAULT_THEME_ID in themes
 
     current = get_theme(DEFAULT_THEME_ID)
     assert current.native  # el look histórico = estilo del sistema
     assert current.qss == ""
+
+    system = get_theme("sistema")
+    assert system.native
+    assert system.qss == ""
 
     for theme_id in ("verde-terminal", "arena-clara"):
         theme = get_theme(theme_id)
@@ -734,6 +826,31 @@ def test_get_theme_unknown_id_falls_back_to_default() -> None:
     from app.themes import DEFAULT_THEME_ID, get_theme
 
     assert get_theme("no-existe").id == DEFAULT_THEME_ID
+
+
+def test_tabs_stylesheet_uses_theme_colors() -> None:
+    from app.themes import DEFAULT_THEME_ID, get_theme, tabs_stylesheet
+
+    theme = get_theme(DEFAULT_THEME_ID)
+    qss = tabs_stylesheet(theme)
+
+    assert "QTabWidget::pane" in qss
+    assert "QTabBar::tab" in qss
+    assert "QMenuBar::item" in qss
+    assert "QHeaderView::section" in qss
+    assert theme.color("surface_alt") in qss
+    assert theme.color("window_text") in qss
+
+
+def test_history_tabs_apply_theme_stylesheet(qapp: QApplication) -> None:
+    from app.themes import DEFAULT_THEME_ID, get_theme
+    from app.ui.history_window import HistoryWindow
+
+    theme = get_theme(DEFAULT_THEME_ID)
+    window = HistoryWindow([], theme=theme)
+
+    assert "QTabBar::tab" in window._tabs.styleSheet()  # noqa: SLF001 - tests
+    assert theme.color("surface_alt") in window._tabs.styleSheet()  # noqa: SLF001 - tests
 
 
 # ------------------------------------------- diálogo Ajustes en pestañas
@@ -763,10 +880,10 @@ def test_settings_dialog_has_tabs_and_appearance(
     general = tabs.widget(0)
     groups = {box.title() for box in general.findChildren(QGroupBox)}
     assert {"Idioma", "Notificaciones", "Información"} <= groups
-    # La combo de temas enumera los 3 temas + «Crear tema nuevo…».
+    # La combo de temas enumera los 4 temas + «Crear tema nuevo…».
     from app.ui.settings_dialog import CREATE_THEME_SENTINEL
 
-    assert dialog._combo_theme.count() == 4  # noqa: SLF001 - tests
+    assert dialog._combo_theme.count() == 5  # noqa: SLF001 - tests
     assert (
         dialog._combo_theme.itemData(dialog._combo_theme.count() - 1)  # noqa: SLF001 - tests
         == CREATE_THEME_SENTINEL
@@ -837,6 +954,102 @@ def test_settings_oculta_instalar_si_ya_esta_instalada(
     dialog = SettingsDialog(get_settings(), notifier_backend="test", version="0.2.1")
 
     assert dialog._button_install.isHidden()  # noqa: SLF001 - tests
+    assert not dialog._uninstall_box.isHidden()  # noqa: SLF001 - tests
+    assert not dialog._button_uninstall.isHidden()  # noqa: SLF001 - tests
+
+
+def test_settings_oculta_desinstalar_si_no_esta_instalada(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.themes import manager as theme_manager
+    from app.ui import settings_dialog as settings_dialog_module
+
+    monkeypatch.setattr(theme_manager, "USER_THEMES_DIR", tmp_path / "themes")
+    monkeypatch.setattr(theme_manager, "_cache", None)
+    monkeypatch.setattr(settings_dialog_module, "is_installed_application", lambda: False)
+
+    dialog = SettingsDialog(get_settings(), notifier_backend="test", version="0.2.1")
+
+    assert dialog._uninstall_box.isHidden()  # noqa: SLF001 - tests
+    assert dialog._button_uninstall.isHidden()  # noqa: SLF001 - tests
+
+
+def test_settings_oculta_instalar_al_completar(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.themes import manager as theme_manager
+    from app.ui import settings_dialog as settings_dialog_module
+    from app.utils.installer import InstallResult
+
+    monkeypatch.setattr(theme_manager, "USER_THEMES_DIR", tmp_path / "themes")
+    monkeypatch.setattr(theme_manager, "_cache", None)
+    monkeypatch.setattr(settings_dialog_module, "is_installed_application", lambda: False)
+
+    class FakeInstallDialog:
+        def __init__(self, parent: object) -> None:
+            self.error = ""
+            self.install_result = InstallResult(ok=True, message="ok")
+
+        def start(self) -> None:
+            pass
+
+        def exec(self) -> int:
+            return 0
+
+    monkeypatch.setattr(settings_dialog_module, "InstallDialog", FakeInstallDialog)
+    monkeypatch.setattr(settings_dialog_module.QMessageBox, "information", lambda *args: None)
+
+    dialog = SettingsDialog(get_settings(), notifier_backend="test", version="0.2.1")
+    dialog._on_install()  # noqa: SLF001 - tests
+
+    assert dialog._button_install.isHidden()  # noqa: SLF001 - tests
+    assert dialog._install_box.isHidden()  # noqa: SLF001 - tests
+    assert not dialog._uninstall_box.isHidden()  # noqa: SLF001 - tests
+    assert not dialog._button_uninstall.isHidden()  # noqa: SLF001 - tests
+
+
+def test_settings_boton_desinstalar_emite_senal_tras_confirmar(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    from app.themes import manager as theme_manager
+    from app.ui import settings_dialog as settings_dialog_module
+
+    monkeypatch.setattr(theme_manager, "USER_THEMES_DIR", tmp_path / "themes")
+    monkeypatch.setattr(theme_manager, "_cache", None)
+    monkeypatch.setattr(settings_dialog_module, "is_installed_application", lambda: True)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: QMessageBox.StandardButton.Yes)
+
+    dialog = SettingsDialog(get_settings(), notifier_backend="test", version="0.2.1")
+    received: list[bool] = []
+    dialog.uninstall_requested.connect(lambda: received.append(True))
+
+    dialog._on_uninstall()  # noqa: SLF001 - tests
+
+    assert received == [True]
+
+
+def test_settings_boton_desinstalar_no_hace_nada_si_cancela(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    from app.themes import manager as theme_manager
+    from app.ui import settings_dialog as settings_dialog_module
+
+    monkeypatch.setattr(theme_manager, "USER_THEMES_DIR", tmp_path / "themes")
+    monkeypatch.setattr(theme_manager, "_cache", None)
+    monkeypatch.setattr(settings_dialog_module, "is_installed_application", lambda: True)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: QMessageBox.StandardButton.No)
+
+    dialog = SettingsDialog(get_settings(), notifier_backend="test", version="0.2.1")
+    received: list[bool] = []
+    dialog.uninstall_requested.connect(lambda: received.append(True))
+
+    dialog._on_uninstall()  # noqa: SLF001 - tests
+
+    assert received == []
 
 
 def test_settings_restaurar_fabrica_emite_sin_borrar_por_si_solo(
@@ -879,11 +1092,13 @@ def test_installer_source_mode_creates_desktop_entry(
     monkeypatch.setenv("HOME", str(tmp_path))
     root = tmp_path / "app"
     (root / "assets").mkdir(parents=True)
+    (root / "main.py").write_text("", encoding="utf-8")
     monkeypatch.setattr(installer, "source_root", lambda: root)
 
     result = installer.install_application()
 
     assert result.ok is True
+    assert installer.is_installed_application() is True
     desktop = tmp_path / ".local" / "share" / "applications" / "pyamp.desktop"
     assert desktop.is_file()
     content = desktop.read_text(encoding="utf-8")
@@ -1129,6 +1344,52 @@ def test_lyrics_editor_lines_are_buttons_and_close_applies_temp(
     assert not dialog.temp_path.exists()
 
 
+def test_lyrics_editor_rewinds_only_the_same_playing_track(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.ui.lyrics_editor as editor_module
+    from app.core.player import STATE_PAUSED, STATE_PLAYING
+
+    class FakePlayer(QObject):
+        position_changed = Signal(int)
+        playback_state_changed = Signal(str)
+
+        def __init__(self, track: Track, state: str) -> None:
+            super().__init__()
+            self.current_track = track
+            self.state = state
+            self.hold_at_end = False
+            self.seeks: list[int] = []
+
+        def seek(self, position_ms: int) -> None:
+            self.seeks.append(position_ms)
+
+        def position_ms(self) -> int:
+            return 0
+
+        def duration_ms(self) -> int:
+            return 0
+
+    lyrics_dir = tmp_path / "letras-rewind"
+    monkeypatch.setattr(editor_module, "LYRICS_DIR", lyrics_dir)
+    audio = tmp_path / "tema-rewind.mp3"
+    audio.write_bytes(b"")
+    track = Track(path=str(audio), title="Tema")
+
+    playing_same = FakePlayer(track, STATE_PLAYING)
+    editor_module.LyricsEditorDialog(track, player=playing_same)  # type: ignore[arg-type]
+    assert playing_same.seeks == [0]
+
+    paused_same = FakePlayer(track, STATE_PAUSED)
+    editor_module.LyricsEditorDialog(track, player=paused_same)  # type: ignore[arg-type]
+    assert paused_same.seeks == []
+
+    other = Track(path=str(tmp_path / "otra.mp3"), title="Otra")
+    playing_other = FakePlayer(other, STATE_PLAYING)
+    editor_module.LyricsEditorDialog(track, player=playing_other)  # type: ignore[arg-type]
+    assert playing_other.seeks == []
+
+
 def test_lyrics_editor_activates_hold_at_end_with_player(
     qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1197,3 +1458,34 @@ def test_format_album_label_hides_placeholder_year() -> None:
     assert format_album_label("Disco", "0") == "Disco"
     assert format_album_label("Disco", None) == "Disco"
     assert format_album_label("Disco", "2020") == "Disco (2020)"
+
+
+def test_download_panel_emite_estado_fuera_del_layout(qapp: QApplication) -> None:
+    from app.ui.download_panel import DownloadPanel
+
+    panel = DownloadPanel()
+    received: list[str] = []
+    panel.status_message.connect(received.append)
+
+    panel.set_status("Buscando canciones…")
+
+    assert received == ["Buscando canciones…"]
+    assert panel.status_label.isVisible() is False
+    assert panel.layout().indexOf(panel.status_label) == -1
+
+
+def test_download_panel_redondea_la_duracion_total(qapp: QApplication) -> None:
+    from app.ui.download_panel import DownloadPanel
+
+    panel = DownloadPanel()
+    panel._on_results(  # noqa: SLF001 - tests
+        [{"title": "Yo Pa Ti Toa", "artist": "Ana Mena", "duration_ms": 213_821}]
+    )
+
+    assert panel._table.item(0, 2).text() == "3:34"  # noqa: SLF001 - tests
+
+
+def test_placeholder_pixmap_se_cachea_por_tamano(qapp: QApplication) -> None:
+    from app.ui.cover_widget import placeholder_pixmap
+
+    assert placeholder_pixmap(48) is placeholder_pixmap(48)

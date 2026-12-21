@@ -141,6 +141,17 @@ def test_remove_missing_tracks(db: LibraryDatabase) -> None:
     assert db.get_track_by_path("/m/b.mp3") is None
 
 
+def test_remove_missing_tracks_only_inside_scanned_root(db: LibraryDatabase) -> None:
+    db.upsert_track(Track(path="/m/musica/a.mp3", title="A"))
+    db.upsert_track(Track(path="/m/otra/b.mp3", title="B"))
+
+    removed = db.remove_missing_tracks(set(), root="/m/musica")
+
+    assert removed == 1
+    assert db.get_track_by_path("/m/musica/a.mp3") is None
+    assert db.get_track_by_path("/m/otra/b.mp3") is not None
+
+
 def test_reset_clears_songs_favorites_playlists_and_history(db: LibraryDatabase) -> None:
     track_id = db.upsert_track(Track(path="/m/a.mp3", title="A", artist="Artista"))
     db.toggle_favorite("/m/a.mp3")
@@ -432,6 +443,7 @@ def test_scanner_full_lifecycle(qapp: QApplication, tmp_path: Path) -> None:
     (folder / "sub").mkdir()
     make_wav(folder / "sub" / "c.wav")
     (folder / "no-audio.txt").write_text("hola")
+    (folder / "video.mp4").write_bytes(b"no es audio")
 
     db_path = tmp_path / "library.db"
     summaries: list[dict] = []
@@ -472,6 +484,35 @@ def test_scanner_full_lifecycle(qapp: QApplication, tmp_path: Path) -> None:
     scanner4.run()
     assert summaries[-1]["removed"] == 1
     assert database.stats()["tracks"] == 2
+    database.close()
+
+
+def test_scanner_walk_error_keeps_known_tracks(
+    qapp: QApplication, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "musica"
+    folder.mkdir()
+    known = folder / "a.mp3"
+    db_path = tmp_path / "library.db"
+    database = LibraryDatabase(db_path)
+    database.upsert_track(Track(path=str(known), title="Conocida"))
+    database.close()
+
+    def fake_walk(_folder: str, onerror: object = None) -> object:
+        if onerror is not None:
+            onerror(PermissionError("sin permiso"))  # type: ignore[operator]
+        return iter(())
+
+    monkeypatch.setattr("app.library.scanner.os.walk", fake_walk)
+    scanner = ScannerThread(str(db_path), str(folder))
+    summaries: list[dict] = []
+    scanner.scan_finished.connect(summaries.append)
+    scanner.run()
+
+    assert summaries[-1]["errors"] == 1
+    assert summaries[-1]["removed"] == 0
+    database = LibraryDatabase(db_path)
+    assert database.get_track_by_path(str(known)) is not None
     database.close()
 
 

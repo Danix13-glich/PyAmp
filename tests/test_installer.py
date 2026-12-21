@@ -155,6 +155,7 @@ def test_is_installed_application_false_desde_codigo(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(installer, "is_frozen", lambda: False)
+    monkeypatch.setattr(installer, "_home", lambda: tmp_path)
     monkeypatch.setattr(installer, "distributable_path", lambda: tmp_path / "pyamp")
     assert installer.is_installed_application() is False
 

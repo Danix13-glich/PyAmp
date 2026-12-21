@@ -18,6 +18,9 @@ THEMES_DIR = Path(__file__).resolve().parent / "data"
 #: Tema que reproduce el look histórico.
 DEFAULT_THEME_ID = "winamp-oscuro"
 
+#: Tema que sigue el aspecto claro/oscuro del sistema operativo.
+SYSTEM_THEME_ID = "sistema"
+
 #: Paleta mínima: reserva para colores ausentes y para el tema de
 #: emergencia si el JSON por defecto desaparece.
 _FALLBACK_COLORS: dict[str, str] = {
@@ -84,6 +87,9 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { height: 0; wi
 QTabWidget::pane { border: 1px solid $border; border-radius: 4px; top: -1px; }
 QTabBar::tab { background-color: $surface_alt; color: $text_muted; padding: 6px 14px; border: 1px solid $border; border-bottom: none; border-top-left-radius: 4px; border-top-right-radius: 4px; margin-right: 2px; }
 QTabBar::tab:selected { background-color: $surface_bg; color: $window_text; }
+QTabBar::tab:hover:!selected { background-color: $button_hover; }
+QLabel[muted="true"] { color: $text_muted; }
+QFrame[historyCard="true"] { border: 1px solid $border; border-radius: 6px; padding: 6px; }
 QGroupBox { border: 1px solid $border; border-radius: 6px; margin-top: 10px; padding-top: 8px; color: $window_text; }
 QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; color: $text_muted; }
 QStatusBar { background-color: $surface_alt; color: $text_muted; }
@@ -120,6 +126,35 @@ class Theme:
             f"QLabel#labelFormat {{ color: {self.color('header_format')}; }}"
             f"QLabel#labelTime {{ color: {self.color('header_time')}; }}"
         )
+
+
+def tabs_stylesheet(theme: Theme) -> str:
+    return (
+        f"QMenuBar {{ background-color: {theme.color('surface_alt')};"
+        f" color: {theme.color('window_text')}; }}"
+        f"QMenuBar::item {{ background-color: transparent;"
+        f" color: {theme.color('window_text')}; padding: 4px 8px; }}"
+        f"QMenuBar::item:selected {{ background-color: {theme.color('button_hover')};"
+        f" color: {theme.color('window_text')}; }}"
+        f"QHeaderView::section {{ background-color: {theme.color('surface_alt')};"
+        f" color: {theme.color('text_muted')}; border: none;"
+        f" border-bottom: 1px solid {theme.color('border')}; padding: 4px; }}"
+        f"QTabWidget::pane {{ border: 1px solid {theme.color('border')};"
+        " border-radius: 4px; top: -1px; }"
+        f"QTabBar::tab {{ background-color: {theme.color('surface_alt')};"
+        f" color: {theme.color('window_text')}; padding: 6px 14px;"
+        f" border: 1px solid {theme.color('border')}; border-bottom: none;"
+        " border-top-left-radius: 4px; border-top-right-radius: 4px;"
+        " margin-right: 2px; }"
+        f"QTabBar::tab:selected {{ background-color: {theme.color('surface_bg')};"
+        f" color: {theme.color('window_text')}; }}"
+        f"QTabBar::tab:hover:!selected {{ background-color: {theme.color('button_hover')}; }}"
+        f"QLabel[muted=\"true\"] {{ color: {theme.color('text_muted')}; }}"
+        f"QFrame[historyCard=\"true\"] {{ border: 1px solid {theme.color('border')};"
+        " border-radius: 6px; padding: 6px; }"
+        f"QTabBar {{ background: transparent; }}"
+        f"QTabWidget::tab-bar {{ alignment: left; }}"
+    )
 
 
 def _parse_theme(path: Path) -> Theme:

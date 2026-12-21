@@ -30,6 +30,7 @@ KEY_SHOW_HIDDEN = "ui/show_hidden"
 KEY_THEME = "ui/theme"
 KEY_LANGUAGE = "ui/language"
 KEY_HEADER_ADAPT = "ui/header_adapt"
+KEY_WELCOME_SHOWN = "ui/welcome_shown"
 KEY_SHORTCUTS = "shortcuts/custom"
 KEY_MEDIA_SHORTCUTS = "shortcuts/media"
 KEY_LIBRARY_FOLDERS = "library/folders"
@@ -40,14 +41,19 @@ KEY_RADIO_OVERRIDES = "radio/overrides"
 KEY_RADIO_HIDDEN = "radio/hidden"
 KEY_RADIO_FOUND = "radio/found"
 KEY_RADIO_LAST = "radio/last"
+KEY_RADIO_FAVORITES = "radio/favorites"
 KEY_HISTORY_NOTIFIED = "history/notified_month"
 KEY_DISK_SAVER = "system/disk_saver"
+KEY_ACCESS_ALL_PLACES = "system/access_all_places"
+KEY_LAST_FOLDER = "library/last_folder"
 
 DEFAULT_VOLUME = 100
 
+#: Tema inicial: sigue el claro/oscuro nativo del sistema.
+DEFAULT_THEME_ID = "sistema"
 #: Tamaño por defecto de la ventana principal (Ajustes → Apariencia).
-DEFAULT_WINDOW_WIDTH = 630
-DEFAULT_WINDOW_HEIGHT = 485
+DEFAULT_WINDOW_WIDTH = 600
+DEFAULT_WINDOW_HEIGHT = 550
 MIN_WINDOW_WIDTH = 480
 MAX_WINDOW_WIDTH = 3840
 MIN_WINDOW_HEIGHT = 360
@@ -57,8 +63,9 @@ MAX_WINDOW_HEIGHT = 2160
 VIEW_CANCIONES = "canciones"
 VIEW_FAVORITOS = "favoritos"
 VIEW_RADIO = "radio"
+VIEW_RADIO_FAVORITOS = "radio_favoritos"
 VIEW_DESCARGAS = "descargas"
-VIEW_MODES = {VIEW_CANCIONES, VIEW_FAVORITOS, VIEW_RADIO, VIEW_DESCARGAS}
+VIEW_MODES = {VIEW_CANCIONES, VIEW_FAVORITOS, VIEW_RADIO, VIEW_RADIO_FAVORITOS, VIEW_DESCARGAS}
 DEFAULT_VIEW_MODE = VIEW_CANCIONES
 
 #: Ajuste automático de la cabecera cuando la ventana es estrecha
@@ -79,6 +86,7 @@ SHORTCUT_DEFAULTS: dict[str, str] = {
     "view_favoritos": "Ctrl+2",
     "view_radio": "Ctrl+3",
     "view_downloads": "Ctrl+4",
+    "view_radio_favorites": "Ctrl+5",
     "fullscreen": "Alt+F11",
     "open_files": "Ctrl+O",
     "open_folder": "Ctrl+Shift+O",
@@ -438,13 +446,35 @@ class Settings:
         self.set_value(KEY_SHOW_HIDDEN, bool(value))
 
     @property
+    def access_all_places(self) -> bool:
+        return _as_bool(self._raw(KEY_ACCESS_ALL_PLACES, False), False)
+
+    @access_all_places.setter
+    def access_all_places(self, value: bool) -> None:
+        self.set_value(KEY_ACCESS_ALL_PLACES, bool(value))
+
+    @property
+    def last_folder(self) -> str:
+        raw = self._raw(KEY_LAST_FOLDER, "")
+        return str(raw or "").strip()
+
+    @last_folder.setter
+    def last_folder(self, value: str) -> None:
+        self.set_value(KEY_LAST_FOLDER, str(value or "").strip())
+
+    @property
     def theme_id(self) -> str:
-        raw = self._raw(KEY_THEME, "")
-        return str(raw).strip() if raw is not None else ""
+        raw = self._raw(KEY_THEME, DEFAULT_THEME_ID)
+        value = str(raw).strip() if raw is not None else ""
+        return value or DEFAULT_THEME_ID
 
     @theme_id.setter
     def theme_id(self, value: str) -> None:
         self.set_value(KEY_THEME, str(value).strip())
+
+    @property
+    def language_configured(self) -> bool:
+        return self._settings.contains(KEY_LANGUAGE)
 
     @property
     def language(self) -> str:
@@ -456,6 +486,15 @@ class Settings:
     def language(self, value: str) -> None:
         key = str(value).strip().lower()
         self.set_value(KEY_LANGUAGE, key if key in LANGUAGES else DEFAULT_LANGUAGE)
+
+    @property
+    def welcome_shown(self) -> bool:
+        """La guía de bienvenida se muestra solo la primera vez."""
+        return _as_bool(self._raw(KEY_WELCOME_SHOWN, False), False)
+
+    @welcome_shown.setter
+    def welcome_shown(self, value: bool) -> None:
+        self.set_value(KEY_WELCOME_SHOWN, bool(value))
 
     # ------------------------------------------------------------ biblioteca
     @property
@@ -558,6 +597,15 @@ class Settings:
     @radio_found.setter
     def radio_found(self, value: str) -> None:
         self.set_value(KEY_RADIO_FOUND, str(value))
+
+    @property
+    def radio_favorites(self) -> str:
+        raw = self._raw(KEY_RADIO_FAVORITES, "")
+        return str(raw) if raw else ""
+
+    @radio_favorites.setter
+    def radio_favorites(self, value: str) -> None:
+        self.set_value(KEY_RADIO_FAVORITES, str(value))
 
     @property
     def last_radio_station(self) -> dict[str, str] | None:

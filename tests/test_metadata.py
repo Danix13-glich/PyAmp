@@ -9,6 +9,7 @@ from mutagen.id3 import TALB, TDRC, TIT2, TPE1, TPOS, TRCK
 from mutagen.wave import WAVE
 
 from app.library.metadata import (
+    AUDIO_EXTENSIONS,
     MetadataError,
     extract_cover,
     format_audio_info,
@@ -110,9 +111,62 @@ def test_extract_cover_returns_cached_file(tmp_path: Path) -> None:
     assert extract_cover(path, dest_dir=dest) == result
 
 
+def test_extract_cover_from_m4a_covr(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from mutagen.mp4 import MP4Cover
+
+    from app.library import covers
+
+    class _Tags:
+        def get(self, key: str) -> object:
+            if key == "covr":
+                return [MP4Cover(TINY_PNG, imageformat=MP4Cover.FORMAT_PNG)]
+            return None
+
+    class _Audio:
+        tags = _Tags()
+
+    source = tmp_path / "cancion.m4a"
+    source.write_bytes(b"audio")
+    monkeypatch.setattr(covers.mutagen, "File", lambda path: _Audio())
+
+    result = extract_cover(source, dest_dir=tmp_path / "covers")
+
+    assert result is not None
+    assert Path(result).suffix == ".png"
+    assert Path(result).read_bytes() == TINY_PNG
+
+
+def test_mp4_extension_is_not_audio() -> None:
+    assert ".mp4" not in AUDIO_EXTENSIONS
+
+
 def test_extract_cover_missing_file_raises(tmp_path: Path) -> None:
     with pytest.raises(MetadataError):
         extract_cover(tmp_path / "no-existe.flac", dest_dir=tmp_path / "covers")
+
+
+def test_extract_cover_uses_unique_sidecar_image(tmp_path: Path) -> None:
+    path = _make_wav(tmp_path / "sin-etiquetas.wav")
+    image = tmp_path / "foto-aleatoria.png"
+    image.write_bytes(TINY_PNG)
+
+    result = extract_cover(path, dest_dir=tmp_path / "covers")
+
+    assert result is not None
+    assert Path(result).read_bytes() == TINY_PNG
+
+
+def test_extract_cover_prefers_image_named_after_audio(tmp_path: Path) -> None:
+    path = _make_wav(tmp_path / "cancion.wav")
+    own_image = tmp_path / "cancion.png"
+    other_image = tmp_path / "cover.png"
+    own_image.write_bytes(b"propia")
+    other_image.write_bytes(b"otra")
+
+    result = extract_cover(path, dest_dir=tmp_path / "covers")
+
+    assert result is not None
+    assert Path(result).read_bytes() == b"propia"
 
 
 # ------------------------------------------- códec y texto real (ajustes)
@@ -153,3 +207,18 @@ def test_format_audio_info_omits_missing_fields() -> None:
         )
         == "FLAC, 6 canales, 96 kHz, 1411 kbit/s"
     )
+
+
+def test_extract_cover_sidecar_con_nombre_cover_variante(tmp_path: Path) -> None:
+    from app.library.covers import extract_cover
+
+    song = _make_wav(tmp_path / "tema.wav")
+    (tmp_path / "Cover (1).png").write_bytes(TINY_PNG)
+    (tmp_path / "back.png").write_bytes(TINY_PNG)
+    dest = tmp_path / "caratulas"
+
+    cover = extract_cover(song, dest_dir=dest)
+
+    assert cover is not None
+    assert Path(cover).suffix == ".png"
+    assert Path(cover).read_bytes() == TINY_PNG

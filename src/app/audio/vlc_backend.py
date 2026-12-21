@@ -258,7 +258,8 @@ class VlcBackend(AudioBackend):
     def set_audio_device(self, device: str) -> None:
         self._audio_device = str(device or "").strip()
         self._last_audio_device = ""
-        if self.is_playing():
+        self._audio_dirty = True
+        if self._has_media and self._player.get_state() != self._vlc.State.Stopped:
             self._schedule_audio_route(force=True)
 
     def refresh_audio_route(self) -> None:
@@ -284,11 +285,19 @@ class VlcBackend(AudioBackend):
                 return
             moved = move_own_audio_streams(target)
             self._last_audio_device = target
+            # Al mover el flujo, VLC puede perder el volumen/mute elegidos.
+            self._audio_dirty = True
             if moved:
                 logger.info("Salida de audio VLC: %s (%d flujo(s))", target, moved)
 
     def _apply_audio_if_ready(self) -> bool:
-        if not self._audio_dirty or not self.is_playing():
+        if not self._audio_dirty:
+            return False
+        if self._player.get_state() not in (
+            self._vlc.State.Playing,
+            self._vlc.State.Paused,
+            self._vlc.State.Buffering,
+        ):
             return False
         self._player.audio_set_volume(self._volume)
         self._player.audio_set_mute(self._muted)

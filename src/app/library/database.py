@@ -306,9 +306,32 @@ def upsert_track(conn: sqlite3.Connection, track: Track, *, commit: bool = True)
     return track_id
 
 
-def remove_missing_tracks(conn: sqlite3.Connection, existing_paths: set[str]) -> int:
+def _path_is_within(path: str, root: Path) -> bool:
+    try:
+        Path(path).resolve().relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return True
+
+
+def remove_missing_tracks(
+    conn: sqlite3.Connection,
+    existing_paths: set[str],
+    root: str | Path | None = None,
+) -> int:
+    """Borra pistas ausentes.
+
+    Con ``root`` solo se consideran las pistas que viven dentro de esa
+    carpeta: escanear una carpeta no debe vaciar las demás de la biblioteca.
+    """
+    root_path = Path(root).expanduser() if root is not None else None
     rows = conn.execute("SELECT path FROM tracks").fetchall()
-    missing = [row["path"] for row in rows if row["path"] not in existing_paths]
+    missing = [
+        row["path"]
+        for row in rows
+        if row["path"] not in existing_paths
+        and (root_path is None or _path_is_within(row["path"], root_path))
+    ]
     if not missing:
         return 0
     conn.executemany("DELETE FROM tracks WHERE path = ?", [(p,) for p in missing])
@@ -686,8 +709,10 @@ class LibraryDatabase:
     def upsert_track(self, track: Track, *, commit: bool = True) -> int:
         return upsert_track(self._conn, track, commit=commit)
 
-    def remove_missing_tracks(self, existing_paths: set[str]) -> int:
-        return remove_missing_tracks(self._conn, existing_paths)
+    def remove_missing_tracks(
+        self, existing_paths: set[str], root: str | Path | None = None
+    ) -> int:
+        return remove_missing_tracks(self._conn, existing_paths, root=root)
 
     def cleanup_orphan_albums_artists(self) -> tuple[int, int]:
         return cleanup_orphan_albums_artists(self._conn)

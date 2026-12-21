@@ -86,8 +86,41 @@ class RadioLibrary:
         return result
 
     def search(self, term: str) -> list[RadioStation]:
-        """Emisoras que coinciden con el texto de búsqueda."""
-        return [station for station in self.stations() if station.matches(term)]
+        """Emisoras que coinciden con el texto de búsqueda, por nombre."""
+        stations = [station for station in self.stations() if station.matches(term)]
+        return sorted(stations, key=lambda station: station.name.casefold())
+
+    def favorites(self) -> set[str]:
+        """URLs de las emisoras marcadas como favoritas."""
+        data = _load(self._settings.radio_favorites, [])
+        if not isinstance(data, list):
+            return set()
+        return {str(item) for item in data if str(item).strip()}
+
+    def is_favorite(self, url: str) -> bool:
+        return str(url) in self.favorites()
+
+    def toggle_favorite(self, url: str) -> bool:
+        """Marca o desmarca una emisora; devuelve el estado resultante."""
+        target = str(url).strip()
+        if not target:
+            return False
+        favorites = self.favorites()
+        if target in favorites:
+            favorites.discard(target)
+            state = False
+        else:
+            favorites.add(target)
+            state = True
+        self._settings.radio_favorites = json.dumps(sorted(favorites), ensure_ascii=False)
+        return state
+
+    def favorite_stations(self) -> list[RadioStation]:
+        favorites = self.favorites()
+        return sorted(
+            [station for station in self.stations() if station.url in favorites],
+            key=lambda station: station.name.casefold(),
+        )
 
     # ------------------------------------------------------------ escritura
     def add(self, station: RadioStation) -> bool:

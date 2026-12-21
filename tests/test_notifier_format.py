@@ -117,3 +117,23 @@ def test_notify_reset_se_envia_aunque_estuviera_desactivado() -> None:
     assert notifier._backend.calls == [  # noqa: SLF001 - test
         ("PyAmp", "PyAmp se ha restablecido", "Abre de nuevo PyAmp para continuar.")
     ]
+
+
+def test_notifier_inicializa_backend_solo_al_primer_uso(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.notifications import notifier as module
+
+    calls: list[str] = []
+
+    def fake_init(self: object) -> None:
+        calls.append("init")
+        self._backend = None  # type: ignore[attr-defined]  # noqa: SLF001 - test
+        self._backend_name = "none"  # type: ignore[attr-defined]  # noqa: SLF001 - test
+
+    monkeypatch.setattr(module.Notifier, "_init_backend", fake_init)
+    notifier = module.Notifier(enabled=True)
+
+    assert calls == []
+    assert notifier.backend_name == "none"
+    assert calls == ["init"]

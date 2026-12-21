@@ -14,10 +14,13 @@ from PySide6.QtCore import (
     Signal,
 )
 from PySide6.QtWidgets import (
+    QAbstractItemView,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QMenu,
+    QSizePolicy,
     QStyle,
     QTableView,
     QToolButton,
@@ -28,15 +31,23 @@ from PySide6.QtWidgets import (
 from app.i18n import tr
 from app.library.database import LibraryDatabase
 from app.library.models import Track
-from app.utils.time_format import format_time
+from app.utils.time_format import format_duration
 
 logger = logging.getLogger(__name__)
 
 #: Retardo del filtro de búsqueda (evita recalcular por tecla).
 SEARCH_DEBOUNCE_MS = 300
 
-COLUMN_NAME, COLUMN_DURATION, COLUMN_ARTIST, COLUMN_CREATED, COLUMN_FAVORITE = range(5)
-HEADERS = ("Nombre", "Duración", "Artista", "Creación", "★")
+COLUMN_NAME, COLUMN_DURATION, COLUMN_ARTIST, COLUMN_FAVORITE = range(4)
+HEADERS = ("Nombre", "Duración", "Artista", "★")
+
+#: Anchos de las columnas. La estrella no cambia nunca; las demás se
+#: reparten el ancho disponible y, si la ventana es muy estrecha, aparece
+#: la barra horizontal en lugar de aplastarlas.
+DURATION_WIDTH = 76
+FAVORITE_WIDTH = 34
+MIN_NAME_WIDTH = 170
+MIN_ARTIST_WIDTH = 110
 
 #: Rol de ordenación: valor comparable de cada columna (str/ int).
 SORT_ROLE = Qt.ItemDataRole.UserRole + 1
@@ -52,14 +63,6 @@ ACTION_RENAME = "rename"
 ACTION_DELETE = "delete"
 ACTION_EDIT_METADATA = "edit_metadata"
 ACTION_EDIT_LYRICS = "edit_lyrics"
-
-
-def created_date(track: Track) -> str:
-    """Fecha de creación del registro (aaaa-mm-dd) para la columna Creación."""
-    added = str(track.added_at or "").strip()
-    if not added:
-        return "—"
-    return added[:10]
 
 
 class SongsTableModel(QAbstractTableModel):
@@ -115,30 +118,43 @@ class SongsTableModel(QAbstractTableModel):
                 name = track.display_title
                 return f"{HIDDEN_PREFIX}{name}" if track.is_hidden else name
             if column == COLUMN_DURATION:
-                return format_time(track.duration_ms) if track.duration_ms > 0 else "—"
+                return format_duration(track.duration_ms) if track.duration_ms > 0 else "—"
             if column == COLUMN_ARTIST:
                 return track.display_artist
-            if column == COLUMN_CREATED:
-                return created_date(track)
             if column == COLUMN_FAVORITE:
                 return "★" if track.is_favorite else ""
         elif role == Qt.ItemDataRole.ToolTipRole:
-            if column == COLUMN_CREATED and track.added_at:
-                return tr("Añadida el {date}").format(date=track.added_at)
             return track.path
         elif role == SORT_ROLE:
             if column == COLUMN_DURATION:
                 return track.duration_ms
             if column == COLUMN_ARTIST:
                 return track.display_artist.casefold()
-            if column == COLUMN_CREATED:
-                # ISO (aaaa-mm-dd): ordena cronológicamente como texto.
-                return str(track.added_at or "")
             if column == COLUMN_FAVORITE:
                 return 1 if track.is_favorite else 0
             name = track.display_title.casefold()
             return f"{HIDDEN_PREFIX}{name}" if track.is_hidden else name
         return None
+
+
+class SongsTableView(QTableView):
+    """Tabla que reparte sus columnas y deja scroll horizontal al estrechar."""
+
+    def resizeEvent(self, event: object) -> None:  # noqa: N802
+        super().resizeEvent(event)  # type: ignore[arg-type]
+        self._fit_columns()
+
+    def _fit_columns(self) -> None:
+        header = self.horizontalHeader()
+        if header is None:
+            return
+        available = max(0, self.viewport().width() - FAVORITE_WIDTH - DURATION_WIDTH)
+        name_width = max(MIN_NAME_WIDTH, int(available * 0.62))
+        artist_width = max(MIN_ARTIST_WIDTH, available - name_width)
+        self.setColumnWidth(COLUMN_NAME, name_width)
+        self.setColumnWidth(COLUMN_DURATION, DURATION_WIDTH)
+        self.setColumnWidth(COLUMN_ARTIST, artist_width)
+        self.setColumnWidth(COLUMN_FAVORITE, FAVORITE_WIDTH)
 
 
 class SongsTable(QWidget):
@@ -181,7 +197,9 @@ class SongsTable(QWidget):
         self._proxy.setFilterCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         self._proxy.setFilterKeyColumn(-1)  # busca en todas las columnas
 
-        self._view = QTableView()
+        self._view = SongsTableView()
+        self._view.setMinimumWidth(0)
+        self._view.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self._view.setModel(self._proxy)
         self._view.setSortingEnabled(True)
         self._view.sortByColumn(COLUMN_NAME, Qt.SortOrder.AscendingOrder)
@@ -190,11 +208,19 @@ class SongsTable(QWidget):
         self._view.setEditTriggers(QTableView.EditTrigger.NoEditTriggers)
         self._view.setAlternatingRowColors(True)
         self._view.verticalHeader().setVisible(False)
-        self._view.setColumnWidth(COLUMN_NAME, 320)
-        self._view.setColumnWidth(COLUMN_DURATION, 80)
-        self._view.setColumnWidth(COLUMN_ARTIST, 220)
-        self._view.setColumnWidth(COLUMN_CREATED, 96)
-        self._view.setColumnWidth(COLUMN_FAVORITE, 32)
+        header = self._view.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionsClickable(True)
+        # El estilo puede imponer un mínimo mayor que la estrella (38 px en
+        # algunos escritorios); se anula para respetar FAVORITE_WIDTH.
+        header.setMinimumSectionSize(0)
+        for column in range(len(HEADERS)):
+            header.setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
+        self._view.setColumnWidth(COLUMN_NAME, 290)
+        self._view.setColumnWidth(COLUMN_DURATION, DURATION_WIDTH)
+        self._view.setColumnWidth(COLUMN_ARTIST, 170)
+        self._view.setColumnWidth(COLUMN_FAVORITE, FAVORITE_WIDTH)
+        self._view._fit_columns()
         self._view.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._view.customContextMenuRequested.connect(self._on_context_menu)
         root.addWidget(self._view, stretch=1)
@@ -264,6 +290,30 @@ class SongsTable(QWidget):
         self._search_timer.stop()
         self._search_edit.setText(term)
         self._apply_filter()
+
+    @property
+    def search_term(self) -> str:
+        return self._search_edit.text().strip()
+
+    def clear_search(self) -> None:
+        self.search("")
+
+    def playback_tracks(self) -> list[Track]:
+        if self._favorites_only:
+            return self._database.favorite_tracks()
+        return self._database.all_tracks()
+
+    def select_track(self, track: Track) -> bool:
+        for row in range(self._proxy.rowCount()):
+            source = self._proxy.mapToSource(self._proxy.index(row, COLUMN_NAME))
+            candidate = self._model.track_at(source.row())
+            if candidate is None or candidate.path != track.path:
+                continue
+            index = self._proxy.index(row, COLUMN_NAME)
+            self._view.setCurrentIndex(index)
+            self._view.scrollTo(index, QAbstractItemView.ScrollHint.PositionAtCenter)
+            return True
+        return False
 
     # --------------------------------------------------------------- internos
     def _on_search_text_changed(self, _text: str) -> None:

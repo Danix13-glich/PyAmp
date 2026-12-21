@@ -1,0 +1,17 @@
+{
+  "id": "sistema",
+  "name": "Sistema",
+  "native": true,
+  "spectrum_hue": 210,
+  "colors": {
+    "header_bg": "#17171b",
+    "header_title": "#f2f2f7",
+    "header_label": "#9e9ea6",
+    "header_format": "#7e7e88",
+    "header_time": "#e8e8ee",
+    "text_muted": "#9e9ea6",
+    "spectrum_bg": "#181818",
+    "spectrum_line": "#464646",
+    "icon": "#e8e8ee"
+  }
+}

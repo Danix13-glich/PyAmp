@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import os
 import platform
+import shlex
 import shutil
 import subprocess
 import sys
@@ -216,13 +217,42 @@ def _mac_bundle(executable: Path) -> Path | None:
     return None
 
 
+def _desktop_entry_is_installed(path: Path) -> bool:
+    """Comprueba que la entrada de escritorio lanza archivos que existen."""
+    try:
+        content = path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    for line in content.splitlines():
+        if not line.startswith("Exec="):
+            continue
+        try:
+            parts = shlex.split(line.removeprefix("Exec=").strip())
+        except ValueError:
+            return False
+        paths = [Path(part) for part in parts if part.startswith("/")]
+        return bool(paths) and all(item.is_file() for item in paths)
+    return False
+
+
 def is_installed_application() -> bool:
+    system = platform.system()
+    if system == "Linux":
+        desktop = _home() / ".local" / "share" / "applications" / f"{APP_ID}.desktop"
+        if _desktop_entry_is_installed(desktop):
+            return True
+    elif system == "Windows":
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            script = Path(local) / "Programs" / APP_NAME / f"{APP_NAME}.bat"
+            if script.is_file():
+                return True
+
     if not is_frozen():
         return False
     exe = distributable_path()
     if exe is None:
         return False
-    system = platform.system()
     if system == "Linux":
         bin_dir = (_home() / ".local" / "bin").resolve()
         return exe.parent.resolve() == bin_dir and exe.name.startswith(APP_ID)

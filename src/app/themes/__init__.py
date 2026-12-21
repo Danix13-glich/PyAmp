@@ -1,5 +1,6 @@
 from app.themes.manager import (
     DEFAULT_THEME_ID,
+    SYSTEM_THEME_ID,
     Theme,
     create_custom_theme,
     delete_all_custom_themes,
@@ -10,10 +11,12 @@ from app.themes.manager import (
     load_themes,
     reload_themes,
     rename_custom_theme,
+    tabs_stylesheet,
 )
 
 __all__ = [
     "DEFAULT_THEME_ID",
+    "SYSTEM_THEME_ID",
     "Theme",
     "create_custom_theme",
     "delete_all_custom_themes",
@@ -24,4 +27,5 @@ __all__ = [
     "load_themes",
     "reload_themes",
     "rename_custom_theme",
+    "tabs_stylesheet",
 ]

@@ -53,6 +53,15 @@ class Notifier:
         self.timeout_ms = timeout_ms
         self.enabled = enabled
         self._backend_name = "none"
+        self._backend: Any = None
+        self._backend_ready = False
+        # El backend (D-Bus en Linux) se carga al primer uso: importar
+        # dbus_next en el arranque añadía ~0,3 s sin necesidad.
+
+    def _ensure_backend(self) -> None:
+        if getattr(self, "_backend_ready", True):
+            return
+        self._backend_ready = True
         self._init_backend()
 
     def _init_backend(self) -> None:
@@ -61,7 +70,7 @@ class Notifier:
             if system == "Linux":
                 from .linux_notifier import LinuxNotifier
 
-                self._backend: Any = LinuxNotifier()
+                self._backend = LinuxNotifier()
                 self._backend_name = "linux-dbus"
             elif system == "Windows":
                 from .windows_notifier import WindowsNotifier
@@ -95,6 +104,7 @@ class Notifier:
 
     @property
     def backend_name(self) -> str:
+        self._ensure_backend()
         return self._backend_name
 
     def notify_track(self, track: Any) -> None:
@@ -118,12 +128,27 @@ class Notifier:
             image_path = None
 
         try:
-            self._send(app_name, title, body, str(image_path) if image_path else None)
+            self._send(
+                app_name,
+                title,
+                body,
+                str(image_path) if image_path else None,
+                replace=True,
+            )
         except Exception as exc:  # noqa: BLE001
             # Regla de oro: la notificación jamás interrumpe la reproducción.
             logger.error("Error enviando notificación (backend=%s): %s", self._backend_name, exc)
 
-    def _send(self, app_name: str, title: str, body: str, image_path: str | None = None) -> Any:
+    def _send(
+        self,
+        app_name: str,
+        title: str,
+        body: str,
+        image_path: str | None = None,
+        *,
+        replace: bool = False,
+    ) -> Any:
+        self._ensure_backend()
         if self._backend is None:
             logger.debug("Sin backend de notificaciones; se omite: %r / %r", title, body)
             return None
@@ -139,6 +164,15 @@ class Notifier:
             )
 
         # Backends propios (Linux/Windows/macOS) implementan notify().
+        sender = getattr(self._backend, "notify_replace", None) if replace else None
+        if callable(sender):
+            return sender(
+                app_name=app_name,
+                title=title,
+                body=body,
+                timeout_ms=self.timeout_ms,
+                image_path=image_path,
+            )
         return self._backend.notify(
             app_name=app_name,
             title=title,
@@ -158,6 +192,7 @@ class Notifier:
     def notify_reset(self) -> None:
         # El aviso de reinicio es obligatorio aunque el usuario tuviera las
         # notificaciones desactivadas antes de restablecer los ajustes.
+        self._ensure_backend()
         title = tr("PyAmp se ha restablecido")
         body = tr("Abre de nuevo PyAmp para continuar.")
         if platform.system() == "Linux" and self._backend_name == "linux-dbus":
@@ -183,6 +218,7 @@ class Notifier:
         # la notificación se ejecuta `on_click` (abrir el ranking).
         if not self.enabled:
             return
+        self._ensure_backend()
         title = tr("Tu historial del mes ya está listo")
         body = tr("Pulsa para ver las 10 canciones más escuchadas del mes pasado.")
         try:
@@ -202,6 +238,8 @@ class Notifier:
             logger.error("Error en notificación de historial: %s", exc)
 
     def close_all(self) -> None:
+        if not getattr(self, "_backend_ready", True):
+            return
         if self._backend is None or self._backend == "plyer":
             return
         try:

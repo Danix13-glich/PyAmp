@@ -1,18 +1,21 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
-from PySide6.QtCore import QRect, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPixmap
+from PySide6.QtCore import QRect, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QLabel, QWidget
 
 from app.i18n import tr
 
-#: Lado del cuadrado en píxeles.
 COVER_SIZE_PX = 64
 
-_PLACEHOLDER_TEXT = "♪"
-_STYLE = "QLabel { border: 1px solid rgba(120,120,120,160); border-radius: 4px; }"
+_STYLE = "QLabel { border: none; padding: 0; background: transparent; }"
+
+#: El logo se rasteriza una sola vez por tamaño; cambiarlo en cada pista
+#: vacía costaba ~170 ms por repintado en el arranque.
+_PLACEHOLDER_CACHE: dict[int, QPixmap] = {}
 
 
 def station_initials(name: str) -> str:
@@ -43,8 +46,52 @@ def station_badge(name: str, size: int, accent: str, text_color: str) -> QPixmap
     return pixmap
 
 
+def _assets_dir() -> Path:
+    base = getattr(sys, "_MEIPASS", None)
+    return (Path(str(base)) if base else Path(__file__).resolve().parents[3]) / "assets"
+
+
+def _to_grayscale(pixmap: QPixmap) -> QPixmap:
+    image = pixmap.toImage().convertToFormat(QImage.Format.Format_ARGB32)
+    for y in range(image.height()):
+        for x in range(image.width()):
+            color = image.pixelColor(x, y)
+            gray = (299 * color.red() + 587 * color.green() + 114 * color.blue()) // 1000
+            color.setRgb(gray, gray, gray, color.alpha())
+            image.setPixelColor(x, y, color)
+    return QPixmap.fromImage(image)
+
+
+def placeholder_pixmap(size: int) -> QPixmap:
+    size = int(size)
+    cached = _PLACEHOLDER_CACHE.get(size)
+    if cached is not None:
+        return cached
+    logo = QPixmap(str(_assets_dir() / "logo.svg"))
+    if not logo.isNull():
+        scaled = logo.scaled(
+            size,
+            size,
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        pixmap = _to_grayscale(scaled)
+    else:
+        pixmap = QPixmap(size, size)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QColor("#9e9ea6"))
+        font = QFont()
+        font.setPixelSize(max(14, int(size * 0.58)))
+        painter.setFont(font)
+        painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, "♪")
+        painter.end()
+    _PLACEHOLDER_CACHE[size] = pixmap
+    return pixmap
+
+
 def save_station_placeholder(name: str, accent: str, text_color: str, path: Path) -> bool:
-    """Guarda el rótulo de reserva de la emisora como foto (carátula local)."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         pixmap = station_badge(name, 512, accent, text_color)
@@ -55,17 +102,20 @@ def save_station_placeholder(name: str, accent: str, text_color: str, path: Path
 
 class CoverLabel(QLabel):
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    double_clicked = Signal()
+
+    def __init__(self, size: int = COVER_SIZE_PX, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFixedSize(COVER_SIZE_PX, COVER_SIZE_PX)
+        self._size = int(size)
+        self.setFixedSize(self._size, self._size)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setToolTip(tr("Carátula"))
         self.setStyleSheet(_STYLE)
         self.clear_cover()
 
     def clear_cover(self) -> None:
-        self.setPixmap(QPixmap())
-        self.setText(_PLACEHOLDER_TEXT)
+        self.setText("")
+        self.setPixmap(placeholder_pixmap(self._size))
 
     def set_cover(self, path: str | Path | None) -> None:
         if not path:
@@ -86,4 +136,8 @@ class CoverLabel(QLabel):
     def set_station_badge(self, name: str, accent: str, text_color: str) -> None:
         self.setText("")
         self.setToolTip(name)
-        self.setPixmap(station_badge(name, COVER_SIZE_PX, accent, text_color))
+        self.setPixmap(station_badge(name, self._size, accent, text_color))
+
+    def mouseDoubleClickEvent(self, event: object) -> None:  # noqa: N802
+        self.double_clicked.emit()
+        super().mouseDoubleClickEvent(event)  # type: ignore[arg-type]

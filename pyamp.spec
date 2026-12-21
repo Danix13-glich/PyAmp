@@ -8,6 +8,9 @@ from PyInstaller.utils.hooks import collect_data_files
 ROOT = Path(SPECPATH)
 
 datas = collect_data_files("certifi")
+# FFmpeg viaja dentro del paquete imageio-ffmpeg: no se registra como una
+# aplicación aparte en el sistema, solo como parte de PyAmp.
+datas += collect_data_files("imageio_ffmpeg")
 assets = ROOT / "assets"
 if assets.is_dir():
     datas.append((str(assets), "assets"))
@@ -19,6 +22,7 @@ hiddenimports = [
     "vlc",
     "certifi",
     "yt_dlp",
+    "imageio_ffmpeg",
     "app.notifications.linux_notifier",
     "app.notifications.reset_helper",
     "app.notifications.windows_notifier",

@@ -45,11 +45,13 @@ from app.core.settings import (
 from app.i18n import LANGUAGES, tr
 from app.themes import (
     DEFAULT_THEME_ID,
+    Theme,
     create_custom_theme,
     delete_custom_theme,
     is_custom_theme,
     load_themes,
     rename_custom_theme,
+    tabs_stylesheet,
 )
 from app.ui.install_dialog import InstallDialog
 from app.utils.disk_saver import (
@@ -81,7 +83,8 @@ SHORTCUT_LABELS: dict[str, str] = {
     "view_canciones": "Ver: Canciones",
     "view_favoritos": "Ver: Favoritos",
     "view_radio": "Ver: Radio",
-    "view_downloads": "Ver: Descargas",
+    "view_radio_favorites": "Ver: Radios (★)",
+    "view_downloads": "Ver: Descargar canciones",
     "fullscreen": "Ventana grande",
     "open_files": "Abrir archivo(s)",
     "open_folder": "Abrir carpeta",
@@ -176,6 +179,7 @@ class SettingsDialog(QDialog):
     erase_main_data = Signal()  # botón rojo: radio + favoritos + canciones
     export_dx1_requested = Signal(str)  # ruta elegida para exportar (.dx1)
     import_dx1_requested = Signal(str)  # ruta elegida para importar (.dx1)
+    uninstall_requested = Signal()
 
     def __init__(
         self,
@@ -184,6 +188,7 @@ class SettingsDialog(QDialog):
         version: str,
         library_stats: dict[str, int] | None = None,
         parent: QWidget | None = None,
+        theme: Theme | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr("Ajustes de PyAmp"))
@@ -195,6 +200,8 @@ class SettingsDialog(QDialog):
 
         layout = QVBoxLayout(self)
         tabs = QTabWidget()
+        if theme is not None:
+            tabs.setStyleSheet(tabs_stylesheet(theme))
         layout.addWidget(tabs)
 
         tabs.addTab(
@@ -284,13 +291,10 @@ class SettingsDialog(QDialog):
         scan_form.addRow(self._check_autoscan)
         outer.addWidget(scan_group)
 
-        dx1_group = QGroupBox(tr("Configuración (.dx1)"))
+        dx1_group = QGroupBox(tr("Configuración (.json)"))
         dx1_form = QFormLayout(dx1_group)
         dx1_help = QLabel(
-            tr(
-                "Formato propio de PyAmp: guarda todo lo transportable (tema, idioma, "
-                "favoritos, emisoras, ubicaciones…) para llevarlo a otro equipo."
-            )
+            tr("Archivo JSON legible: guarda todo lo transportable para llevarlo " "a otro equipo.")
         )
         dx1_help.setWordWrap(True)
         dx1_form.addRow(dx1_help)
@@ -298,10 +302,10 @@ class SettingsDialog(QDialog):
         dx1_layout = QHBoxLayout(dx1_row)
         dx1_layout.setContentsMargins(0, 0, 0, 0)
         self._button_export_dx1 = QPushButton(tr("Exportar…"))
-        self._button_export_dx1.setToolTip(tr("Guarda la configuración en un archivo .dx1"))
+        self._button_export_dx1.setToolTip(tr("Guarda la configuración en un archivo .json"))
         self._button_export_dx1.clicked.connect(self._on_export_dx1)
         self._button_import_dx1 = QPushButton(tr("Importar…"))
-        self._button_import_dx1.setToolTip(tr("Restaura la configuración desde un archivo .dx1"))
+        self._button_import_dx1.setToolTip(tr("Restaura la configuración desde un archivo .json"))
         self._button_import_dx1.clicked.connect(self._on_import_dx1)
         dx1_layout.addWidget(self._button_export_dx1)
         dx1_layout.addWidget(self._button_import_dx1)
@@ -334,6 +338,7 @@ class SettingsDialog(QDialog):
             )
 
         install_box = QWidget()
+        self._install_box = install_box
         install_layout = QVBoxLayout(install_box)
         install_layout.setContentsMargins(0, 6, 0, 0)
         install_layout.setSpacing(4)
@@ -341,12 +346,43 @@ class SettingsDialog(QDialog):
         self._button_install.setToolTip(tr("Instala PyAmp en este equipo"))
         self._button_install.clicked.connect(self._on_install)
         install_layout.addWidget(self._button_install)
-        if is_installed_application():
+        installed = is_installed_application()
+        if installed:
             # Ya se ejecuta desde la copia instalada: no hay nada que instalar.
-            self._button_install.hide()
-            install_box.hide()
+            self._hide_install()
         info_form.addRow(install_box)
+
+        uninstall_box = QWidget()
+        self._uninstall_box = uninstall_box
+        uninstall_layout = QVBoxLayout(uninstall_box)
+        uninstall_layout.setContentsMargins(0, 0, 0, 0)
+        uninstall_layout.setSpacing(4)
+        self._button_uninstall = QPushButton(tr("Desinstalar PyAmp"))
+        self._button_uninstall.setToolTip(tr("Desinstala PyAmp y sus datos de este equipo"))
+        self._button_uninstall.clicked.connect(self._on_uninstall)
+        uninstall_layout.addWidget(self._button_uninstall)
+        if not installed:
+            self._uninstall_box.hide()
+            self._button_uninstall.hide()
+        info_form.addRow(uninstall_box)
         outer.addWidget(info_group)
+
+        credits_group = QGroupBox(tr("Programas y código incluido"))
+        credits_layout = QVBoxLayout(credits_group)
+        credits = QLabel(
+            tr(
+                "FFmpeg: descarga y convierte el audio a MP3. Se incluye como binario "
+                "mediante imageio-ffmpeg; no se ha modificado su código.\n"
+                "yt-dlp: obtiene el audio de las búsquedas. Sin modificaciones.\n"
+                "PySide6/Qt, Mutagen, Pillow, dbus-next y requests: bibliotecas que "
+                "usa PyAmp.\n"
+                "Los iconos de las emisoras pertenecen a sus respectivas emisoras."
+            )
+        )
+        credits.setWordWrap(True)
+        credits.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        credits_layout.addWidget(credits)
+        outer.addWidget(credits_group)
         outer.addStretch(1)
 
         scroll = QScrollArea()
@@ -588,6 +624,20 @@ class SettingsDialog(QDialog):
         layout.addWidget(self._build_disk_saver())
         layout.addWidget(self._build_erase_data())
 
+        access_group = QGroupBox(tr("Acceso a carpetas"))
+        access_layout = QVBoxLayout(access_group)
+        self._check_access_all = QCheckBox(tr("Acceso a todos los lugares (Linux)"))
+        self._check_access_all.setToolTip(
+            tr(
+                "Permite abrir carpetas fuera de tu carpeta personal, como /home/ "
+                "(las carpetas de otros usuarios) o discos del sistema. No hace "
+                "falta para {home} ni sus subcarpetas."
+            ).format(home=Path.home())
+        )
+        self._check_access_all.setChecked(self._settings.access_all_places)
+        access_layout.addWidget(self._check_access_all)
+        layout.addWidget(access_group)
+
         reset_group = QGroupBox(tr("Restaurar valores de fábrica"))
         reset_layout = QVBoxLayout(reset_group)
         hint = QLabel(
@@ -625,6 +675,15 @@ class SettingsDialog(QDialog):
         )
         hint.setWordWrap(True)
         layout.addWidget(hint)
+        warning = QLabel(
+            tr(
+                "Hace que ocupe menos espacio en disco, si, pero acorta muy poco "
+                "la vida del disco."
+            )
+        )
+        warning.setWordWrap(True)
+        warning.setStyleSheet("font-style: italic;")
+        layout.addWidget(warning)
 
         self._check_disk_saver = QCheckBox(tr("Reductor de espacio en disco"))
         self._check_disk_saver.setChecked(self._settings.disk_saver)
@@ -636,7 +695,7 @@ class SettingsDialog(QDialog):
 
         self._label_saver_info = QLabel(self._saver_info_text())
         self._label_saver_info.setWordWrap(True)
-        self._label_saver_info.setStyleSheet("color: #9e9ea6;")
+        self._label_saver_info.setProperty("muted", True)
         layout.addWidget(self._label_saver_info)
 
         buttons = QHBoxLayout()
@@ -766,10 +825,10 @@ class SettingsDialog(QDialog):
         self._button_erase_selected = QPushButton(tr("Eliminar lo seleccionado"))
         self._button_erase_selected.clicked.connect(self._on_erase_selected)
         buttons.addWidget(self._button_erase_selected)
-        self._button_erase_main = QPushButton(tr("Eliminar radio, favoritos y canciones"))
+        self._button_erase_main = QPushButton(tr("Eliminar todo"))
         self._button_erase_main.setStyleSheet(
             "QPushButton { background-color: #b3261e; color: #ffffff;"
-            " padding: 6px 14px; border-radius: 4px; }"
+            " border-radius: 4px; }"
             " QPushButton:hover { background-color: #d93025; }"
             " QPushButton:pressed { background-color: #8c1d17; }"
         )
@@ -846,6 +905,14 @@ class SettingsDialog(QDialog):
         self.factory_reset.emit()
 
     # ------------------------------------------------------------ instalación
+    def _hide_install(self) -> None:
+        self._button_install.hide()
+        self._install_box.hide()
+
+    def _show_uninstall(self) -> None:
+        self._uninstall_box.show()
+        self._button_uninstall.show()
+
     def _on_install(self) -> None:
         self._button_install.setEnabled(False)
         dialog = InstallDialog(self)
@@ -863,6 +930,8 @@ class SettingsDialog(QDialog):
         installed = dialog.install_result
         if installed is None:
             return
+        self._hide_install()
+        self._show_uninstall()
         if not (installed.installer_removable and installed.installer_path):
             QMessageBox.information(self, tr("Instalación completada"), installed.message)
             return
@@ -882,12 +951,41 @@ class SettingsDialog(QDialog):
                 tr("No se pudo eliminar el archivo instalador."),
             )
 
+    def _on_uninstall(self) -> None:
+        answer = QMessageBox.warning(
+            self,
+            tr("Desinstalar PyAmp"),
+            tr(
+                "¿Desinstalar PyAmp de este equipo?\n\n"
+                "Se eliminarán la aplicación instalada, la configuración, la "
+                "biblioteca, las carátulas, las letras, las descargas guardadas "
+                "por PyAmp y el runtime.\n"
+                "Tus archivos de música no se borran.\n\n"
+                "PyAmp se cerrará para completar la desinstalación."
+            ),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.accept()
+        self.uninstall_requested.emit()
+
     def _build_shortcuts(self, settings: Settings) -> QWidget:
         page = QWidget()
         layout = QVBoxLayout(page)
         hint = QLabel(tr("Pulsa la combinación nueva en cada recuadro. Vacío = valor por defecto."))
         hint.setWordWrap(True)
         layout.addWidget(hint)
+        note = QLabel(
+            tr(
+                "Si el PC no tiene las teclas ya definidas en su configuracion, "
+                "aqui solo funcionara si esta en la app en ese momento."
+            )
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("font-style: italic;")
+        layout.addWidget(note)
 
         custom = settings.shortcuts
         self._shortcut_edits: dict[str, QKeySequenceEdit] = {}
@@ -955,6 +1053,7 @@ class SettingsDialog(QDialog):
         self.apply_media_shortcuts.emit(self._collect_media_shortcuts())
         self.apply_audio_device.emit(str(self._combo_audio_device.currentData() or ""))
         self._settings.auto_scan_on_start = self._check_autoscan.isChecked()
+        self._settings.access_all_places = self._check_access_all.isChecked()
         self.accept()
 
     def _resolve_theme_id(self) -> str:

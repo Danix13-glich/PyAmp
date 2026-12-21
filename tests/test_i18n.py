@@ -13,6 +13,7 @@ from app.i18n import (
     DEFAULT_LANGUAGE,
     LANGUAGES,
     current_language,
+    detect_system_language,
     language_name,
     set_language,
     tr,
@@ -69,6 +70,34 @@ def test_tr_translates_known_texts_to_arabic() -> None:
     assert tr("&Archivo") == "&ملف"
     assert tr("Ajustes de PyAmp") == "إعدادات PyAmp"
     assert tr("texto sin traducir") == "texto sin traducir"
+
+
+@pytest.mark.parametrize(
+    ("ui_languages", "expected"),
+    [
+        (["en-US", "en"], "en"),
+        (["es-ES"], "es"),
+        (["it-IT"], "it"),
+        (["ar-SA"], "ar"),
+        (["pt-BR"], "es"),
+        (["ca-ES"], "es"),
+        (["fr-FR"], "es"),
+    ],
+)
+def test_detect_system_language_maps_available_locales(
+    monkeypatch: pytest.MonkeyPatch, ui_languages: list[str], expected: str
+) -> None:
+    from PySide6.QtCore import QLocale
+
+    class FakeLocale:
+        def uiLanguages(self) -> list[str]:
+            return ui_languages
+
+        def name(self) -> str:
+            return ui_languages[0]
+
+    monkeypatch.setattr(QLocale, "system", staticmethod(lambda: FakeLocale()))
+    assert detect_system_language() == expected
 
 
 def test_arabic_is_right_to_left() -> None:
@@ -162,8 +191,8 @@ def test_english_translates_table_headers(qapp: QApplication, tmp_path: Path) ->
     try:
         table = SongsTable(database)
         headers = [
-            table.model.headerData(section, Qt.Orientation.Horizontal) for section in range(5)
+            table.model.headerData(section, Qt.Orientation.Horizontal) for section in range(4)
         ]
-        assert headers == ["Name", "Duration", "Artist", "Created", "★"]
+        assert headers == ["Name", "Duration", "Artist", "★"]
     finally:
         database.close()

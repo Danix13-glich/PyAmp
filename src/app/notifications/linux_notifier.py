@@ -52,6 +52,7 @@ class LinuxNotifier:
         self._thread: threading.Thread | None = None
         self._bus: Any = None
         self._ids: list[int] = []  # solo se toca desde el hilo del loop
+        self._last_id: int | None = None
         self._action_installed = False
         self._pending_actions: dict[int, Callable[[], None]] = {}
         self._pending_closed: dict[int, Callable[[], None]] = {}
@@ -65,9 +66,36 @@ class LinuxNotifier:
         timeout_ms: int = 5000,
         image_path: str | None = None,
     ) -> concurrent.futures.Future[None]:
+        return self._notify_public(app_name, title, body, timeout_ms, image_path, replace=False)
+
+    def notify_replace(
+        self,
+        app_name: str,
+        title: str,
+        body: str,
+        timeout_ms: int = 5000,
+        image_path: str | None = None,
+    ) -> concurrent.futures.Future[None]:
+        """Reemplaza la notificación anterior y reinicia su tiempo de vida."""
+        return self._notify_public(app_name, title, body, timeout_ms, image_path, replace=True)
+
+    def _notify_public(
+        self,
+        app_name: str,
+        title: str,
+        body: str,
+        timeout_ms: int,
+        image_path: str | None,
+        *,
+        replace: bool,
+    ) -> concurrent.futures.Future[None]:
         loop = self._ensure_loop()
+        replaces_id = (self._last_id or 0) if replace else 0
         future = asyncio.run_coroutine_threadsafe(
-            self._notify_async(app_name, title, body, timeout_ms, image_path), loop
+            self._notify_async(
+                app_name, title, body, timeout_ms, image_path, replaces_id=replaces_id
+            ),
+            loop,
         )
         future.add_done_callback(self._log_result)
         return future
@@ -136,6 +164,7 @@ class LinuxNotifier:
         actions: list[str] | None = None,
         on_action: Callable[[], None] | None = None,
         on_closed: Callable[[], None] | None = None,
+        replaces_id: int = 0,
     ) -> None:
         hints: dict[str, Variant] = {
             # Silenciosa: nunca reproduce sonido propio.
@@ -154,7 +183,7 @@ class LinuxNotifier:
             signature=NOTIFY_SIGNATURE,
             body=[
                 app_name,
-                0,  # replaces_id: 0 = notificación nueva
+                int(replaces_id),  # 0 = nueva; otro id = reemplazar la anterior
                 "",  # app_icon: usamos image-data, no icono del sistema
                 html.escape(title),
                 html.escape(body),
@@ -174,6 +203,7 @@ class LinuxNotifier:
             raise RuntimeError(reply.error_name or "error D-Bus desconocido")
         if reply.body:
             notification_id = int(reply.body[0])
+            self._last_id = notification_id
             self._ids.append(notification_id)
             if actions and on_action is not None:
                 self._pending_actions[notification_id] = on_action
@@ -212,6 +242,7 @@ class LinuxNotifier:
         return False
 
     async def _close_all_async(self) -> None:
+        self._last_id = None
         try:
             bus = await self._get_bus()
             while self._ids:

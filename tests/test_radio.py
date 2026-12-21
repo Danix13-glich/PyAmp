@@ -270,7 +270,7 @@ def test_panel_select_relative_wraps_and_plays(qapp: QApplication, tmp_path: Pat
     panel.select_relative(1)  # avanza a la segunda
     panel.select_relative(-1)  # vuelve a la primera
 
-    assert [station.name for station in played] == ["Uno", "Dos", "Uno"]
+    assert [station.name for station in played] == ["Dos", "Uno", "Dos"]
 
 
 def test_panel_bottom_buttons_are_edit_remove_new(qapp: QApplication, tmp_path: Path) -> None:
@@ -285,3 +285,25 @@ def test_panel_bottom_buttons_are_edit_remove_new(qapp: QApplication, tmp_path: 
     assert textos == ["Editar", "Eliminar", "Nuevo"]
     assert not hasattr(panel, "_button_play")
     assert not hasattr(panel, "_button_stop")
+
+
+def test_favorites_are_sorted_and_panel_filters_them(qapp: QApplication, tmp_path: Path) -> None:
+    library = RadioLibrary(_settings(tmp_path))
+    library.set_found_stations(
+        [
+            RadioStation("Zeta", "http://zeta", "Pop", "España"),
+            RadioStation("Alfa", "http://alfa", "Rock", "España"),
+        ]
+    )
+    assert library.toggle_favorite("http://zeta") is True
+    assert library.toggle_favorite("http://alfa") is True
+    assert [station.name for station in library.favorite_stations()] == ["Alfa", "Zeta"]
+
+    panel = RadioPanel(library)
+    panel.set_favorites_only(True)
+    assert panel._table.rowCount() == 2  # noqa: SLF001 - tests
+    assert panel._table.item(0, 3).text() == "★"  # noqa: SLF001 - tests
+
+    panel._on_cell_clicked(0, 3)  # noqa: SLF001 - tests
+    assert library.is_favorite("http://alfa") is False
+    assert panel._table.rowCount() == 1  # noqa: SLF001 - tests

@@ -1,10 +1,8 @@
-"""Exportación e importación de la configuración de PyAmp en formato ``.dx1``.
+"""Exportación e importación de la configuración de PyAmp en formato JSON.
 
-El ``.dx1`` es un formato propio de PyAmp (nunca se usó antes en el
-proyecto): un documento al estilo **Markdown** —tabla de metadatos, títulos
-``##`` y bloques de código cercados— cuyo contenido son objetos **JSON**.
-Así es legible con cualquier editor de texto y a la vez parseable por la app,
-y sirve para llevar toda la configuración de un equipo a otro.
+El archivo ``.json`` guarda metadatos y secciones en JSON puro, legible y
+parseable por cualquier herramienta. También se acepta el antiguo ``.dx1``
+(Markdown con bloques JSON) para no romper copias anteriores.
 """
 
 from __future__ import annotations
@@ -23,10 +21,10 @@ from app.version import __version__
 logger = logging.getLogger(__name__)
 
 #: Identificador y versión del formato.
-DX1_FORMAT = "pyamp-dx1"
-DX1_VERSION = 1
-DX1_SUFFIX = ".dx1"
-DX1_FILTER = "Configuración PyAmp (*.dx1)"
+DX1_FORMAT = "pyamp-config"
+DX1_VERSION = 2
+DX1_SUFFIX = ".json"
+DX1_FILTER = "Configuración PyAmp (*.json)"
 
 #: Títulos de sección del documento.
 SECTION_INTERFACE = "Interfaz"
@@ -77,18 +75,13 @@ def export_dx1(
 
 
 def _render(meta: dict[str, str], sections: list[tuple[str, dict[str, Any]]]) -> str:
-    lines = [f"# PyAmp — configuración ({DX1_SUFFIX})", "", "| Campo | Valor |", "| --- | --- |"]
-    for key, value in meta.items():
-        lines.append(f"| {key} | {value} |")
-    lines.append("")
-    for title, data in sections:
-        lines.append(f"## {title}")
-        lines.append("")
-        lines.append("```json")
-        lines.append(json.dumps(data, ensure_ascii=False, indent=2))
-        lines.append("```")
-        lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
+    payload = {
+        "formato": DX1_FORMAT,
+        "version": DX1_VERSION,
+        "meta": meta,
+        "secciones": dict(sections),
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
 
 def _theme_block(settings: Settings) -> dict[str, Any]:
@@ -150,7 +143,7 @@ def _library_block(settings: Settings, library: Any) -> dict[str, Any]:
         stats = library.stats()
         favorites = library.favorite_tracks()
     except Exception:  # noqa: BLE001 - la BD no debe tumbar el export
-        logger.exception("no se pudo leer la biblioteca para el .dx1")
+        logger.exception("no se pudo leer la biblioteca para el .json")
         return block
     block.update(
         {
@@ -180,7 +173,7 @@ def _radio_block(settings: Settings, radio: Any) -> dict[str, Any]:
                 for station in radio.stations()
             ]
         except Exception:  # noqa: BLE001
-            logger.exception("no se pudieron leer las emisoras para el .dx1")
+            logger.exception("no se pudieron leer las emisoras para el .json")
     return {
         "emisoras": len(stations),
         "estaciones": stations,
@@ -198,7 +191,7 @@ def _history_block(library: Any) -> dict[str, Any]:
         row = library.connection.execute("SELECT COUNT(*) AS n FROM play_history").fetchone()
         block["reproducciones"] = int(row["n"]) if row is not None else 0
     except Exception:  # noqa: BLE001
-        logger.exception("no se pudo leer el historial para el .dx1")
+        logger.exception("no se pudo leer el historial para el .json")
     return block
 
 
@@ -215,11 +208,21 @@ def _system_block(settings: Settings) -> dict[str, Any]:
 
 # ------------------------------------------------------------------ importar
 def parse_dx1(text: str) -> dict[str, Any]:
-    """Divide un ``.dx1`` en ``{"meta": {...}, "sections": {...}}``.
-
-    Tolera el formato a mano: cualquier bloque cercado con `` ```json `` que
-    preceda a un título ``##`` se toma como datos de esa sección.
-    """
+    """Divide un JSON (o un antiguo ``.dx1``) en meta y secciones."""
+    stripped = text.lstrip()
+    if stripped.startswith("{"):
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            raw_sections = payload.get("secciones", payload.get("sections", {}))
+            json_sections = raw_sections if isinstance(raw_sections, dict) else {}
+            json_meta = payload.get("meta", {})
+            return {
+                "meta": json_meta if isinstance(json_meta, dict) else {},
+                "sections": {str(k): v for k, v in json_sections.items()},
+            }
     meta: dict[str, str] = {}
     sections: dict[str, Any] = {}
     current: str | None = None
@@ -264,7 +267,7 @@ def parse_dx1(text: str) -> dict[str, Any]:
 
 
 def import_dx1(path: str | Path, settings: Settings) -> dict[str, Any]:
-    """Aplica un ``.dx1`` y devuelve un resumen de lo que se restauró."""
+    """Aplica un archivo JSON y devuelve un resumen de lo que se restauró."""
     source = Path(path)
     parsed = parse_dx1(source.read_text(encoding="utf-8", errors="replace"))
     sections = parsed["sections"]

@@ -3,9 +3,10 @@ from __future__ import annotations
 import urllib.parse
 from datetime import datetime
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
 
 from app.i18n import tr
 from app.library.covers import extract_cover
+from app.themes import Theme, tabs_stylesheet
 from app.ui.history_share import (
     MEDAL_COLORS,
     REST_COLOR,
@@ -30,7 +32,7 @@ from app.ui.history_share import (
 from app.ui.history_share import entry_artist as _entry_artist
 from app.ui.history_share import entry_int as _entry_int
 from app.ui.history_share import entry_title as _entry_title
-from app.utils.time_format import format_time
+from app.utils.time_format import format_duration
 
 NOT_READY_TEXT = "Aún no está listo :/"
 
@@ -76,6 +78,26 @@ def _youtube_link(entry: dict[str, object]) -> str:
     return f"https://www.youtube.com/results?{params}"
 
 
+class CtrlClickLabel(QLabel):
+
+    def mouseReleaseEvent(self, event: object) -> None:  # noqa: N802
+        modifiers = getattr(event, "modifiers", lambda: Qt.KeyboardModifier.NoModifier)()
+        button = getattr(event, "button", lambda: Qt.MouseButton.NoButton)()
+        if button == Qt.MouseButton.LeftButton and modifiers & Qt.KeyboardModifier.ControlModifier:
+            anchor = self.anchorAt(event.position().toPoint())  # type: ignore[attr-defined]
+            if anchor:
+                if not QDesktopServices.openUrl(QUrl(anchor)):
+                    QApplication.clipboard().setText(anchor)
+                    QMessageBox.information(
+                        self,
+                        tr("Enlace copiado"),
+                        tr("No se pudo abrir el navegador. El enlace se copió al " "portapapeles."),
+                    )
+                event.accept()  # type: ignore[attr-defined]
+                return
+        super().mouseReleaseEvent(event)  # type: ignore[arg-type]
+
+
 class HistoryWindow(QDialog):
 
     delete_requested = Signal(int)
@@ -93,6 +115,7 @@ class HistoryWindow(QDialog):
         searches: list[dict[str, object]] | None = None,
         downloads: list[dict[str, object]] | None = None,
         parent: QWidget | None = None,
+        theme: Theme | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr("Historial — PyAmp"))
@@ -113,6 +136,8 @@ class HistoryWindow(QDialog):
         layout.setSpacing(8)
 
         self._tabs = QTabWidget()
+        if theme is not None:
+            self._tabs.setStyleSheet(tabs_stylesheet(theme))
         self._tabs.addTab(self._build_ranking(entries, ready), tr("Más escuchadas"))
         self._index_searches = self._tabs.addTab(self._build_searches(searches), tr("Búsquedas"))
         self._index_downloads = self._tabs.addTab(self._build_downloads(downloads), tr("Descargas"))
@@ -159,6 +184,17 @@ class HistoryWindow(QDialog):
 
         self._tabs.currentChanged.connect(self._sync_bottom_buttons)
         self._sync_bottom_buttons(self._tabs.currentIndex())
+
+    def show_tab(self, tab: str) -> None:
+        """Abre directamente Ranking, Búsquedas o Descargas."""
+        indexes = {
+            "ranking": 0,
+            "searches": self._index_searches,
+            "downloads": self._index_downloads,
+        }
+        index = indexes.get(tab, 0)
+        if 0 <= index < self._tabs.count():
+            self._tabs.setCurrentIndex(index)
 
     def _sync_bottom_buttons(self, index: int) -> None:
         """Muestra en la zona de abajo los botones de la pestaña activa."""
@@ -343,11 +379,7 @@ class HistoryWindow(QDialog):
 
     def _build_search_row(self, entry: dict[str, object]) -> QFrame:
         frame = QFrame()
-        frame.setObjectName("searchHistoryRow")
-        frame.setStyleSheet(
-            "QFrame#searchHistoryRow { border: 1px solid #505050;"
-            " border-radius: 6px; padding: 6px; }"
-        )
+        frame.setProperty("historyCard", True)
         row = QHBoxLayout(frame)
         row.setContentsMargins(8, 6, 8, 6)
         row.setSpacing(10)
@@ -369,15 +401,16 @@ class HistoryWindow(QDialog):
         info.addWidget(
             QLabel(
                 tr("Duración: {duration}").format(
-                    duration=format_time(duration_ms) if duration_ms > 0 else "—"
+                    duration=format_duration(duration_ms) if duration_ms > 0 else "—"
                 )
             )
         )
-        link_label = QLabel()
+        link_label = CtrlClickLabel()
         if link:
             link_label.setText(tr("Enlace: {link}").format(link=f'<a href="{link}">{link}</a>'))
-            link_label.setOpenExternalLinks(True)
+            link_label.setOpenExternalLinks(False)
             link_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+            link_label.setToolTip(tr("Ctrl+clic para abrir en el navegador"))
         else:
             link_label.setText(tr("Enlace: —"))
         link_label.setWordWrap(True)
@@ -461,11 +494,7 @@ class HistoryWindow(QDialog):
 
     def _build_download_row(self, entry: dict[str, object]) -> QFrame:
         frame = QFrame()
-        frame.setObjectName("downloadHistoryRow")
-        frame.setStyleSheet(
-            "QFrame#downloadHistoryRow { border: 1px solid #505050;"
-            " border-radius: 6px; padding: 6px; }"
-        )
+        frame.setProperty("historyCard", True)
         row = QHBoxLayout(frame)
         row.setContentsMargins(8, 6, 8, 6)
         row.setSpacing(10)
@@ -494,7 +523,7 @@ class HistoryWindow(QDialog):
         info.addWidget(QLabel(" · ".join(details)))
         path_label = QLabel(str(entry.get("path") or ""))
         path_label.setWordWrap(True)
-        path_label.setStyleSheet("color: #9e9ea6;")
+        path_label.setProperty("muted", True)
         info.addWidget(path_label)
         row.addLayout(info, stretch=1)
 
@@ -519,7 +548,7 @@ class HistoryWindow(QDialog):
         pixmap = self._cover_pixmap(path)
         if pixmap is None:
             label.setText("♪")
-            label.setStyleSheet("color: #9e9ea6;")
+            label.setProperty("muted", True)
             return label
         label.setPixmap(
             pixmap.scaled(

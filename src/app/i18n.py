@@ -26,6 +26,7 @@ _EN: dict[str, str] = {
     "Abrir &carpeta...": "Open &folder...",
     "Escanear &biblioteca": "Scan &library",
     "Escanear &otra carpeta...": "Scan &another folder...",
+    "Buscar canciones...": "Find songs...",
     "Creación": "Created",
     "Añadida el {date}": "Added on {date}",
     "&Cargar playlist...": "&Load playlist...",
@@ -423,6 +424,27 @@ _EN: dict[str, str] = {
         "Automatic installation is only available in the packaged app."
     ),
     "Sistema operativo no compatible.": "Unsupported operating system.",
+    "Desinstalar PyAmp": "Uninstall PyAmp",
+    "Desinstala PyAmp y sus datos de este equipo": (
+        "Uninstall PyAmp and its data from this computer"
+    ),
+    "¿Desinstalar PyAmp de este equipo?\n\nSe eliminarán la aplicación instalada, la configuración, la biblioteca, las carátulas, las letras, las descargas guardadas por PyAmp y el runtime.\nTus archivos de música no se borran.\n\nPyAmp se cerrará para completar la desinstalación.": (
+        "Uninstall PyAmp from this computer?\n\nThe installed app, settings, library, "
+        "covers, lyrics, files downloaded by PyAmp and the runtime will be deleted.\n"
+        "Your music files are not deleted.\n\nPyAmp will close to complete the uninstall."
+    ),
+    "Desinstalando PyAmp al cerrar…": "Uninstalling PyAmp on exit…",
+    "PyAmp se desinstalará al cerrar la aplicación.": (
+        "PyAmp will be uninstalled when the app closes."
+    ),
+    "No se pudo preparar la desinstalación: {error}": ("Could not prepare uninstallation: {error}"),
+    "PyAmp se ha desinstalado. Se eliminaron {count} archivos o carpetas.": (
+        "PyAmp was uninstalled. {count} files or folders were removed."
+    ),
+    "No se pudo eliminar todo: {items}": "Could not delete everything: {items}",
+    "No se encontró ninguna instalación de PyAmp que eliminar.": (
+        "No PyAmp installation was found to remove."
+    ),
     # ------------------------------------------- 0.2.3: radio/búsquedas/historial
     "Buscar en internet la canción que suena en la radio": (
         "Search the internet for the song playing on the radio"
@@ -479,7 +501,7 @@ _EN: dict[str, str] = {
     "No se pudo eliminar el archivo: {error}": "Could not delete the file: {error}",
     "Archivo de lista eliminado: {name}": "Playlist file deleted: {name}",
     # -------------------------------------- 0.2.6: descargas/actualizaciones
-    "&Descargas": "&Downloads",
+    "Descargar canciones": "Download songs",
     "Pega un enlace de YouTube (o de otra web) para esa canción, o escribe un título para buscar. Después puedes escucharla antes de descargarla.": (
         "Paste a YouTube (or other web) link for that song, or type a title to search. "
         "You can listen before downloading."
@@ -671,7 +693,7 @@ _EN: dict[str, str] = {
     "Todavía no hay descargas.": "No downloads yet.",
     "Ver búsquedas": "View searches",
     "Ver descargas": "View downloads",
-    "Ver: Descargas": "View: Downloads",
+    "Ver: Descargar canciones": "View: Download songs",
     "Ya comprimido: {names}": "Already compressed: {names}",
     "Ya está listo :D": "It's ready :D",
     "Comprime en .zip las cachés de desarrollo y los datos de PyAmp que solo hacen falta mientras suena (carátulas y letras): al abrir la app lo necesario se descomprime y, al cerrar, se vuelve a comprimir. Las carpetas build y dist no se comprimen (son binarios ya comprimidos): se pueden eliminar porque se regeneran al compilar.": "Compresses development caches and PyAmp's data that is only needed while playing (covers and lyrics) into .zip files: whatever is needed is uncompressed when you open the app and compressed again when you close it. The build and dist folders are not compressed (they are already-compressed binaries): you can delete them because they are regenerated when you compile.",
@@ -682,6 +704,9 @@ _EN: dict[str, str] = {
     "¿Eliminar las carpetas build y dist?\n\nSe regeneran al compilar PyAmp. Ahorrarás {size}.": "Delete the build and dist folders?\n\nThey are regenerated when you compile PyAmp. You will save {size}.",
     "Eliminando…": "Deleting…",
     "No hay carpetas de compilación": "There are no build folders",
+    "A&yuda": "&Help",
+    "Guía de inicio": "Getting started",
+    "Empezar a usar PyAmp": "Start using PyAmp",
 }
 
 #: Traducciones al italiano (misma clave: la cadena española).
@@ -692,6 +717,7 @@ _IT: dict[str, str] = {
     "Abrir &carpeta...": "Apri &cartella...",
     "Escanear &biblioteca": "Scansiona &libreria",
     "Escanear &otra carpeta...": "Scansiona &un'altra cartella...",
+    "Buscar canciones...": "Cerca canzoni...",
     "Creación": "Creazione",
     "Añadida el {date}": "Aggiunta il {date}",
     "&Cargar playlist...": "&Carica playlist...",
@@ -1107,6 +1133,30 @@ _IT: dict[str, str] = {
         "L'installazione automatica è disponibile solo nell'app pacchettizzata."
     ),
     "Sistema operativo no compatible.": "Sistema operativo non supportato.",
+    "Desinstalar PyAmp": "Disinstalla PyAmp",
+    "Desinstala PyAmp y sus datos de este equipo": (
+        "Disinstalla PyAmp e i suoi dati da questo computer"
+    ),
+    "¿Desinstalar PyAmp de este equipo?\n\nSe eliminarán la aplicación instalada, la configuración, la biblioteca, las carátulas, las letras, las descargas guardadas por PyAmp y el runtime.\nTus archivos de música no se borran.\n\nPyAmp se cerrará para completar la desinstalación.": (
+        "Disinstallare PyAmp da questo computer?\n\nVerranno eliminati l'app installata, "
+        "le impostazioni, la libreria, le copertine, i testi, i file scaricati da PyAmp "
+        "e il runtime.\nI file musicali non vengono eliminati.\n\n"
+        "PyAmp verrà chiuso per completare la disinstallazione."
+    ),
+    "Desinstalando PyAmp al cerrar…": "Disinstallazione di PyAmp alla chiusura…",
+    "PyAmp se desinstalará al cerrar la aplicación.": (
+        "PyAmp verrà disinstallato alla chiusura dell'app."
+    ),
+    "No se pudo preparar la desinstalación: {error}": (
+        "Impossibile preparare la disinstallazione: {error}"
+    ),
+    "PyAmp se ha desinstalado. Se eliminaron {count} archivos o carpetas.": (
+        "PyAmp è stato disinstallato. Sono stati eliminati {count} file o cartelle."
+    ),
+    "No se pudo eliminar todo: {items}": "Impossibile eliminare tutto: {items}",
+    "No se encontró ninguna instalación de PyAmp que eliminar.": (
+        "Nessuna installazione di PyAmp trovata da rimuovere."
+    ),
     # ------------------------------------------- 0.2.3: radio/búsquedas/historial
     "Buscar en internet la canción que suena en la radio": (
         "Cerca su internet la canzone che suona alla radio"
@@ -1163,7 +1213,7 @@ _IT: dict[str, str] = {
     "No se pudo eliminar el archivo: {error}": "Impossibile eliminare il file: {error}",
     "Archivo de lista eliminado: {name}": "File della playlist eliminato: {name}",
     # -------------------------------------- 0.2.6: download/aggiornamenti
-    "&Descargas": "&Download",
+    "Descargar canciones": "Scarica canzoni",
     "Pega un enlace de YouTube (o de otra web) para esa canción, o escribe un título para buscar. Después puedes escucharla antes de descargarla.": (
         "Incolla un link di YouTube (o di altro sito) per quella canzone, o scrivi un "
         "titolo per cercare. Puoi ascoltarla prima di scaricarla."
@@ -1361,7 +1411,7 @@ _IT: dict[str, str] = {
     "Todavía no hay descargas.": "Nessun download ancora.",
     "Ver búsquedas": "Vedi ricerche",
     "Ver descargas": "Vedi download",
-    "Ver: Descargas": "Vedi: Download",
+    "Ver: Descargar canciones": "Vedi: Scarica canzoni",
     "Ya comprimido: {names}": "Già compressi: {names}",
     "Ya está listo :D": "È pronto :D",
     "Comprime en .zip las cachés de desarrollo y los datos de PyAmp que solo hacen falta mientras suena (carátulas y letras): al abrir la app lo necesario se descomprime y, al cerrar, se vuelve a comprimir. Las carpetas build y dist no se comprimen (son binarios ya comprimidos): se pueden eliminar porque se regeneran al compilar.": "Comprime in .zip le cache di sviluppo e i dati di PyAmp che servono solo durante la riproduzione (copertine e testi): all'apertura dell'app ciò che serve viene decompresso e, alla chiusura, ricompresso. Le cartelle build e dist non vengono compressi (sono binari già compressi): puoi eliminarle perché vengono rigenerate alla compilazione.",
@@ -1372,6 +1422,9 @@ _IT: dict[str, str] = {
     "¿Eliminar las carpetas build y dist?\n\nSe regeneran al compilar PyAmp. Ahorrarás {size}.": "Eliminare le cartelle build e dist?\n\nVengono rigenerate alla compilazione di PyAmp. Risparmierai {size}.",
     "Eliminando…": "Eliminazione…",
     "No hay carpetas de compilación": "Non ci sono cartelle di build",
+    "A&yuda": "&Aiuto",
+    "Guía de inicio": "Guida introduttiva",
+    "Empezar a usar PyAmp": "Inizia a usare PyAmp",
 }
 
 #: Traducciones al árabe (misma clave: la cadena española).
@@ -1382,6 +1435,7 @@ _AR: dict[str, str] = {
     "Abrir &carpeta...": "فتح &مجلد...",
     "Escanear &biblioteca": "فحص &المكتبة",
     "Escanear &otra carpeta...": "فحص &مجلد آخر...",
+    "Buscar canciones...": "البحث عن أغانٍ...",
     "Creación": "تاريخ الإنشاء",
     "Añadida el {date}": "أُضيفت في {date}",
     "&Cargar playlist...": "&تحميل قائمة التشغيل...",
@@ -1766,6 +1820,23 @@ _AR: dict[str, str] = {
         "التثبيت التلقائي متاح فقط في التطبيق المعبّأ."
     ),
     "Sistema operativo no compatible.": "نظام التشغيل غير مدعوم.",
+    "Desinstalar PyAmp": "إلغاء تثبيت PyAmp",
+    "Desinstala PyAmp y sus datos de este equipo": ("أزل تثبيت PyAmp وبياناته من هذا الجهاز"),
+    "¿Desinstalar PyAmp de este equipo?\n\nSe eliminarán la aplicación instalada, la configuración, la biblioteca, las carátulas, las letras, las descargas guardadas por PyAmp y el runtime.\nTus archivos de música no se borran.\n\nPyAmp se cerrará para completar la desinstalación.": (
+        "هل تريد إزالة تثبيت PyAmp من هذا الجهاز؟\n\nسيتم حذف التطبيق المثبّت "
+        "والإعدادات والمكتبة والصور والأغاني النصية والملفات التي نزّلها PyAmp "
+        "والبيئة التشغيلية.\nلن يتم حذف ملفات الموسيقى.\n\nسيُغلق PyAmp لإكمال إزالة التثبيت."
+    ),
+    "Desinstalando PyAmp al cerrar…": "جارٍ إزالة تثبيت PyAmp عند الإغلاق…",
+    "PyAmp se desinstalará al cerrar la aplicación.": ("ستتم إزالة تثبيت PyAmp عند إغلاق التطبيق."),
+    "No se pudo preparar la desinstalación: {error}": ("تعذّر تجهيز إزالة التثبيت: {error}"),
+    "PyAmp se ha desinstalado. Se eliminaron {count} archivos o carpetas.": (
+        "تمت إزالة تثبيت PyAmp. تم حذف {count} ملفًا أو مجلدًا."
+    ),
+    "No se pudo eliminar todo: {items}": "تعذّر حذف كل شيء: {items}",
+    "No se encontró ninguna instalación de PyAmp que eliminar.": (
+        "لم يتم العثور على تثبيت لـ PyAmp لإزالته."
+    ),
     # ------------------------------------------- 0.2.3: radio/búsquedas/historial
     "Buscar en internet la canción que suena en la radio": (
         "ابحث في الإنترنت عن الأغنية التي تُبث على الراديو"
@@ -1820,7 +1891,7 @@ _AR: dict[str, str] = {
     "No se pudo eliminar el archivo: {error}": "تعذّر حذف الملف: {error}",
     "Archivo de lista eliminado: {name}": "تم حذف ملف قائمة التشغيل: {name}",
     # -------------------------------------- 0.2.6: التنزيلات والتحديثات
-    "&Descargas": "&التنزيلات",
+    "Descargar canciones": "تنزيل الأغاني",
     "Pega un enlace de YouTube (o de otra web) para esa canción, o escribe un título para buscar. Después puedes escucharla antes de descargarla.": (
         "الصق رابط YouTube (أو موقع آخر) لأغنية معيّنة، أو اكتب عنواناً للبحث. "
         "يمكنك الاستماع إليها قبل تنزيلها."
@@ -2004,7 +2075,7 @@ _AR: dict[str, str] = {
     "Todavía no hay descargas.": "لا توجد تنزيلات بعد.",
     "Ver búsquedas": "عرض عمليات البحث",
     "Ver descargas": "عرض التنزيلات",
-    "Ver: Descargas": "عرض: التنزيلات",
+    "Ver: Descargar canciones": "عرض: تنزيل الأغاني",
     "Ya comprimido: {names}": "مُضغوط بالفعل: {names}",
     "Ya está listo :D": "أصبح جاهزًا :D",
     "Comprime en .zip las cachés de desarrollo y los datos de PyAmp que solo hacen falta mientras suena (carátulas y letras): al abrir la app lo necesario se descomprime y, al cerrar, se vuelve a comprimir. Las carpetas build y dist no se comprimen (son binarios ya comprimidos): se pueden eliminar porque se regeneran al compilar.": "يضغط ذاخر التطوير وبيانات PyAmp التي لا تُطلب إلا أثناء التشغيل (الأغلفة والكلمات) في ملفات .zip: عند فتح التطبيق يُفكّ ضغط ما يلزم، وعند إغلاقه يُعاد ضغطه. لا تُضغط مجلدات build وdist (إنها ملفات ثنائية مضغوطة أصلًا): يمكنك حذفها لأنها تُعاد بناءها عند تجميع PyAmp.",
@@ -2015,6 +2086,9 @@ _AR: dict[str, str] = {
     "¿Eliminar las carpetas build y dist?\n\nSe regeneran al compilar PyAmp. Ahorrarás {size}.": "هل تريد حذف مجلدَي build وdist؟\n\nتُعاد بناؤهما عند تجميع PyAmp. ستوفّر {size}.",
     "Eliminando…": "جارٍ الحذف…",
     "No hay carpetas de compilación": "لا توجد مجلدات بناء",
+    "A&yuda": "&مساعدة",
+    "Guía de inicio": "دليل البدء",
+    "Empezar a usar PyAmp": "ابدأ استخدام PyAmp",
 }
 
 #: Traducciones por código de idioma.
@@ -2023,6 +2097,31 @@ _TRANSLATIONS: dict[str, dict[str, str]] = {
     "it": _IT,
     "ar": _AR,
 }
+
+
+def detect_system_language() -> str:
+    """Idioma del dispositivo, o el más cercano de los disponibles."""
+    try:
+        from PySide6.QtCore import QLocale
+
+        locale = QLocale.system()
+        candidates = list(locale.uiLanguages()) or [locale.name()]
+    except Exception:  # noqa: BLE001 - sin Qt todavía: se usa el idioma base
+        candidates = []
+    aliases = {
+        "es": "es",
+        "en": "en",
+        "it": "it",
+        "ar": "ar",
+        "pt": "es",
+        "ca": "es",
+        "gl": "es",
+    }
+    for candidate in candidates:
+        code = str(candidate).replace("_", "-").split("-", 1)[0].strip().lower()
+        if code in aliases:
+            return aliases[code]
+    return DEFAULT_LANGUAGE
 
 
 def set_language(code: str) -> str:

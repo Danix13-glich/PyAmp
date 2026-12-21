@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFormLayout,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
 
 from app.i18n import tr
 from app.library.models import Track
+from app.lyrics.online import OnlineLyrics
 from app.utils.paths import LYRICS_DIR
 
 logger = logging.getLogger(__name__)
@@ -110,6 +112,9 @@ class LyricsWindow(QDialog):
     search_requested = Signal()
     manual_search_requested = Signal(str, str)
     refresh_requested = Signal()
+    candidate_chosen = Signal(object)
+    play_requested = Signal()
+    stop_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -134,13 +139,19 @@ class LyricsWindow(QDialog):
         self._list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         layout.addWidget(self._list, stretch=1)
 
+        self._options = QListWidget()
+        self._options.setMaximumHeight(120)
+        self._options.setVisible(False)
+        self._options.itemSelectionChanged.connect(self._on_candidate_selected)
+        layout.addWidget(self._options)
+
         self._placeholder = QLabel(tr(PLACEHOLDER_TEXT))
         self._placeholder.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._placeholder.setWordWrap(True)
         placeholder_font = QFont(self._placeholder.font())
         placeholder_font.setPointSize(placeholder_font.pointSize() + 1)
         self._placeholder.setFont(placeholder_font)
-        self._placeholder.setStyleSheet("color: #9e9ea6;")
+        self._placeholder.setProperty("muted", True)
 
         self._search_button = QPushButton(tr("Buscar letra en internet"))
         self._search_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -171,10 +182,31 @@ class LyricsWindow(QDialog):
         self._status.setWordWrap(True)
         layout.addWidget(self._status)
 
+        self._candidate_footer = QWidget()
+        footer = QHBoxLayout(self._candidate_footer)
+        footer.setContentsMargins(0, 0, 0, 0)
+        footer.setSpacing(6)
+        self._button_play = QPushButton(tr("Play"))
+        self._button_play.clicked.connect(self.play_requested.emit)
+        self._button_stop = QPushButton(tr("Stop"))
+        self._button_stop.clicked.connect(self.stop_requested.emit)
+        footer.addWidget(self._button_play)
+        footer.addWidget(self._button_stop)
+        footer.addStretch(1)
+        self._button_cancel = QPushButton(tr("Cancelar"))
+        self._button_cancel.clicked.connect(self._on_candidate_cancel)
+        self._button_select = QPushButton(tr("Seleccionar"))
+        self._button_select.clicked.connect(self._on_candidate_select)
+        footer.addWidget(self._button_cancel)
+        footer.addWidget(self._button_select)
+        self._candidate_footer.setVisible(False)
+        layout.addWidget(self._candidate_footer)
+
         self._entries: list[tuple[int, str]] = []
         self._times: list[int] = []
         self._active_row = -1
         self._track: Track | None = None
+        self._candidates: list[OnlineLyrics] = []
         self._base_font = self._list.font()
         self._active_font = QFont(self._base_font)
         self._active_font.setBold(True)
@@ -188,6 +220,41 @@ class LyricsWindow(QDialog):
 
     def _on_search_clicked(self) -> None:
         self.search_requested.emit()
+
+    def _on_candidate_selected(self) -> None:
+        row = self._options.currentRow()
+        if 0 <= row < len(self._candidates):
+            self._show_candidate(row)
+
+    def _show_candidate(self, row: int) -> None:
+        if not 0 <= row < len(self._candidates):
+            return
+        candidate = self._candidates[row]
+        text = candidate.synced.strip() or candidate.plain.strip()
+        self._list.clear()
+        self._entries = parse_lrc(text)
+        if self._entries:
+            for _position_ms, lyric in self._entries:
+                self._list.addItem(lyric)
+        else:
+            for line in text.splitlines():
+                if line.strip():
+                    self._list.addItem(line.strip())
+        self._times = []
+        self._active_row = -1
+        self._list.scrollToTop()
+
+    def _on_candidate_cancel(self) -> None:
+        self._candidates = []
+        self._options.clear()
+        self._options.setVisible(False)
+        self._candidate_footer.setVisible(False)
+        self.show_track(self._track)
+
+    def _on_candidate_select(self) -> None:
+        row = self._options.currentRow()
+        if 0 <= row < len(self._candidates):
+            self.candidate_chosen.emit(self._candidates[row])
 
     def _on_manual_search_clicked(self) -> None:
         track = self._track
@@ -225,6 +292,27 @@ class LyricsWindow(QDialog):
     def set_status(self, text: str) -> None:
         self._status.setText(text)
 
+    def show_candidates(self, candidates: list[OnlineLyrics]) -> None:
+        self._candidates = list(candidates)
+        self._options.clear()
+        for candidate in self._candidates:
+            minutes = int(candidate.duration_s // 60)
+            seconds = int(candidate.duration_s % 60)
+            self._options.addItem(
+                f"{candidate.track_name} — {candidate.artist_name} " f"({minutes}:{seconds:02d})"
+            )
+        self._options.setVisible(True)
+        self._candidate_footer.setVisible(True)
+        self._empty_view.setVisible(False)
+        self._placeholder.setVisible(False)
+        self._list.setVisible(True)
+        self._status.setText(
+            tr("Elige una de las {count} letras encontradas").format(count=len(self._candidates))
+        )
+        if self._candidates:
+            self._options.setCurrentRow(0)
+            self._show_candidate(0)
+
     def set_searching(self, searching: bool) -> None:
         self._search_button.setEnabled(not searching)
         self._manual_button.setEnabled(not searching)
@@ -239,6 +327,10 @@ class LyricsWindow(QDialog):
         self._track = track
         self._manual_available = False
         self._manual_button.hide()
+        self._candidates = []
+        self._options.clear()
+        self._options.setVisible(False)
+        self._candidate_footer.setVisible(False)
         self._list.clear()
         self._set_placeholder(False)
 
@@ -278,6 +370,7 @@ class LyricsWindow(QDialog):
                 self._set_placeholder(True, offer_search=True)
                 return
             self._list.addItem(raw)
+            self._list.scrollToTop()
             self._status.setText(
                 tr("{name}: sin marcas de tiempo [mm:ss]").format(name=lrc_path.name)
             )
@@ -287,6 +380,7 @@ class LyricsWindow(QDialog):
         for _position_ms, lyric in self._entries:
             self._list.addItem(lyric)
         self._times = [position_ms for position_ms, _lyric in self._entries]
+        self._list.scrollToTop()
 
     def _set_placeholder(self, visible: bool, *, offer_search: bool = False) -> None:
         self._placeholder.setVisible(visible)
