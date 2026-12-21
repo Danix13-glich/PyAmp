@@ -12,6 +12,17 @@
 - **M4A o MP3**: M4A no recodifica; MP3 necesita FFmpeg instalado en el sistema.
 - Las canciones descargadas se añaden solas a la biblioteca y al historial.
 
+## Desinstalación
+
+- **Desde la app**: Ajustes → General → Información → Desinstalar PyAmp.
+- **Desde la carpeta del proyecto**: cierra PyAmp y ejecuta `python3 uninstall.py`.
+- Elimina la instalación y los datos ocultos de PyAmp (configuración, biblioteca, carátulas, letras, caché e historial) sin tocar tu música.
+
+## Otras mejoras
+
+- **Cuatro temas visuales**, incluido el nuevo tema **Sistema** que sigue el aspecto del escritorio.
+- Descargas, letras y radio completadas, con mejoras en carátulas, notificaciones y búsqueda de emisoras.
+
 Todo funciona con servicios y librerías de **código abierto y gratuitos**: LRCLIB (letras), radio-browser (emisoras), yt-dlp (búsqueda y descargas) y certifi (certificados).
 
 ## Archivos
